@@ -433,8 +433,23 @@ object DayBookParserAndHygiene {
         "Other"
     )
 
+    const val FLAG_MOVED_TO_CASH_WALLET = "moved_to_cash_wallet"
+    const val FLAG_SETTLED_SHOP_CREDIT = "settled_shop_credit"
+
+    fun isAtmWithdrawal(tx: TransactionRecord): Boolean {
+        if (tx.accountType != AccountType.DEBIT || tx.debit <= 0.0) return false
+        val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+        return desc.contains("atm wdl") ||
+            desc.contains("atm withdrawal") ||
+            desc.contains("cash withdrawal") ||
+            desc.contains("atm cash")
+    }
+
     fun isSelfTransfer(tx: TransactionRecord): Boolean {
         if (tx.category.equals("Self Transfer", ignoreCase = true)) return true
+        if (tx.settledByTxId == FLAG_MOVED_TO_CASH_WALLET || tx.settledByTxId == FLAG_SETTLED_SHOP_CREDIT) {
+            return true
+        }
         val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
         return isSelfTransferDescription(desc)
     }

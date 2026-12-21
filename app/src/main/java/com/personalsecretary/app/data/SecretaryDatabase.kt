@@ -45,7 +45,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 balance_diff REAL NOT NULL,
                 sort_order INTEGER NOT NULL,
                 splits_json TEXT NOT NULL DEFAULT '',
-                funding_source TEXT NOT NULL DEFAULT ''
+                funding_source TEXT NOT NULL DEFAULT '',
+                settled_by_tx_id TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -86,6 +87,9 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         legacyMentalCheckinCleanupStatements(oldVersion).forEach(db::execSQL)
         legacyRemovedModulesCleanupStatements(oldVersion).forEach(db::execSQL)
         fundingSourceMigrationStatements(oldVersion).forEach { stmt ->
+            runCatching { db.execSQL(stmt) }
+        }
+        settlementMigrationStatements(oldVersion).forEach { stmt ->
             runCatching { db.execSQL(stmt) }
         }
     }
@@ -177,7 +181,20 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 }
             }
 
-            // Replace only Google-Sheets-synced accounts so local Cash (Wife) & Other Bank entries survive syncs.
+            // Preserve local settlement / ATM-transfer flags on Debit Card rows across sync refreshes
+            val savedSettlementByFp = HashMap<String, String>()
+            db.rawQuery(
+                "SELECT account_type, date_iso, debit, credit, balance, settled_by_tx_id FROM transactions WHERE account_type = 'DEBIT' AND settled_by_tx_id != ''",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val fp = "${c.getString(0)}|${c.getString(1)}|${Math.round(c.getDouble(2) * 100.0)}|${Math.round(c.getDouble(3) * 100.0)}|${Math.round(c.getDouble(4) * 100.0)}"
+                    val flag = c.getString(5).orEmpty()
+                    if (flag.isNotBlank()) savedSettlementByFp[fp] = flag
+                }
+            }
+
+            // Replace only Google-Sheets-synced accounts so local Cash Wallet, Shop Credit, Wife Cash & Other Bank entries survive syncs.
             db.delete("transactions", SYNCED_ACCOUNTS_DELETE_WHERE, null)
             transactions.forEachIndexed { index, tx ->
                 val fp = tx.fingerprintKey()
@@ -215,6 +232,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                     put("sort_order", index)
                     put("splits_json", splitsJsonStr)
                     put("funding_source", tx.fundingSource)
+                    put("settled_by_tx_id", tx.settledByTxId.ifBlank { savedSettlementByFp[fp].orEmpty() })
                 }
                 db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -255,6 +273,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             put("sort_order", nextSort)
             put("splits_json", encodeSplitsJson(tx.splits))
             put("funding_source", tx.fundingSource)
+            put("settled_by_tx_id", tx.settledByTxId)
         }
         db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         if (tx.splits.isNotEmpty()) {
@@ -270,6 +289,24 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
     suspend fun updateTransactionBalance(id: String, balance: Double) = withContext(Dispatchers.IO) {
         val values = ContentValues().apply { put("balance", balance) }
         writableDatabase.update("transactions", values, "id = ?", arrayOf(id))
+    }
+
+    suspend fun markTransactionsSettled(
+        txIds: List<String>,
+        settledByTxId: String
+    ) = withContext(Dispatchers.IO) {
+        if (txIds.isEmpty()) return@withContext
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply { put("settled_by_tx_id", settledByTxId) }
+            txIds.forEach { id ->
+                db.update("transactions", cv, "id = ?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     suspend fun updateTransactionDetails(
@@ -381,7 +418,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
     suspend fun loadTransactions(): List<TransactionRecord> = withContext(Dispatchers.IO) {
         val out = mutableListOf<TransactionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, account_type, date_iso, raw_date, description, normalized_description, debit, credit, balance, category, auto_categorized, is_balance_anomaly, balance_diff, splits_json, funding_source FROM transactions ORDER BY sort_order ASC",
+            "SELECT id, account_type, date_iso, raw_date, description, normalized_description, debit, credit, balance, category, auto_categorized, is_balance_anomaly, balance_diff, splits_json, funding_source, settled_by_tx_id FROM transactions ORDER BY sort_order ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -400,7 +437,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                     isBalanceAnomaly = c.getInt(11) == 1,
                     balanceDiff = c.getDouble(12),
                     splits = decodeSplitsJson(c.getString(13)),
-                    fundingSource = c.getString(14).orEmpty()
+                    fundingSource = c.getString(14).orEmpty(),
+                    settledByTxId = c.getString(15).orEmpty()
                 )
             }
         }
@@ -536,7 +574,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "clara_finance.db"
-        private const val DB_VERSION = 7
+        private const val DB_VERSION = 8
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"

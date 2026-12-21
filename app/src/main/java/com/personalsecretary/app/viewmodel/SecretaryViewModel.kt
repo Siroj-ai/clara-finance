@@ -484,10 +484,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             val today = LocalDate.now()
             val iso = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
             val sheetDate = "${today.monthValue}/${today.dayOfMonth}/${today.year}"
-            val effectiveIsDebit = if (accountType == AccountType.WIFE_CASH) true else isDebit
+            val effectiveIsDebit = if (accountType == AccountType.WIFE_CASH || accountType == AccountType.SHOP_CREDIT) true else isDebit
             val cleanFundingSource = when (accountType) {
                 AccountType.WIFE_CASH -> fundingSource.trim().ifBlank { "Cash (Wife)" }
                 AccountType.OTHER_BANK -> fundingSource.trim().ifBlank { "Other Bank" }
+                AccountType.CASH_WALLET -> fundingSource.trim().ifBlank { "Cash Wallet" }
+                AccountType.SHOP_CREDIT -> fundingSource.trim().ifBlank { "Shop Credit" }
                 else -> ""
             }
             val scriptUrl = _uiState.value.profile.appsScriptUrl
@@ -507,6 +509,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
             val nextBal = when (accountType) {
                 AccountType.WIFE_CASH -> 0.0
+                AccountType.CASH_WALLET -> {
+                    val prevCash = _uiState.value.snapshot.cashWalletBalance
+                    DayBookSyncClient.computeNextBalance(prevCash, amount, effectiveIsDebit)
+                }
+                AccountType.SHOP_CREDIT -> {
+                    val prevShopDue = _uiState.value.snapshot.unpaidShopCreditByShop[cleanFundingSource] ?: 0.0
+                    DayBookParserAndHygiene.round2(prevShopDue + amount)
+                }
                 AccountType.OTHER_BANK -> {
                     val prevOther = _uiState.value.transactions
                         .lastOrNull {
@@ -563,6 +573,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             val splitMsg = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
             val initialToast = when (accountType) {
                 AccountType.WIFE_CASH -> "Logged under Cash (Wife)$splitMsg — counted in habits & categories without touching bank balance."
+                AccountType.CASH_WALLET -> "Logged under Cash Wallet$splitMsg — Cash in pocket updated."
+                AccountType.SHOP_CREDIT -> "Added to $cleanFundingSource Khata$splitMsg — tracked in unpaid shop dues & spending."
                 AccountType.OTHER_BANK -> "Logged under $cleanFundingSource$splitMsg (kept separate from Debit Card)."
                 else -> remotePreflight?.localOnlyMessage ?: "Transaction$splitMsg saved locally."
             }
@@ -596,6 +608,148 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         it.copy(statusToast = "Saved locally only; Day Book write failed: ${err.localizedMessage ?: "unknown error"}")
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * 1-tap ATM Withdrawal -> Cash Wallet conversion:
+     * Marks the Debit Card ATM row as Self Transfer (preventing a one-day lump expense spike)
+     * and credits the exact withdrawal amount into local Cash Wallet so daily cash spends track accurately.
+     */
+    fun moveAtmWithdrawalToCashWallet(txId: String) {
+        viewModelScope.launch {
+            val existing = _uiState.value.transactions.firstOrNull { it.id == txId } ?: return@launch
+            if (existing.accountType != AccountType.DEBIT || existing.debit <= 0.0) return@launch
+            if (existing.settledByTxId == DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET) {
+                _uiState.update { it.copy(statusToast = "This ATM withdrawal is already in your Cash Wallet.") }
+                return@launch
+            }
+            val amount = existing.debit
+            val newDesc = existing.normalizedDescription.ifBlank { existing.description }.ifBlank { "ATM Cash Withdrawal" }
+            database.updateTransactionDetails(
+                txId = existing.id,
+                newDescription = newDesc,
+                newCategory = "Self Transfer",
+                splits = emptyList(),
+                txFingerprint = existing.fingerprintKey()
+            )
+            database.markTransactionsSettled(
+                txIds = listOf(existing.id),
+                settledByTxId = DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET
+            )
+            val newCashBalance = DayBookParserAndHygiene.round2(_uiState.value.snapshot.cashWalletBalance + amount)
+            val cashLoadRecord = TransactionRecord(
+                id = "cashload_${UUID.randomUUID().toString().take(8)}",
+                accountType = AccountType.CASH_WALLET,
+                dateIso = existing.dateIso,
+                rawDate = existing.rawDate,
+                description = "ATM Cash Load (${existing.dateIso})",
+                normalizedDescription = "ATM Cash Load (${existing.dateIso})",
+                debit = 0.0,
+                credit = amount,
+                balance = newCashBalance,
+                category = "Self Transfer",
+                fundingSource = "Cash Wallet",
+                settledByTxId = existing.id
+            )
+            database.appendSingleTransaction(cashLoadRecord)
+            val updated = database.loadTransactions()
+            val cur = _uiState.value.profile.currencySymbol
+            _uiState.update {
+                it.copy(
+                    transactions = updated,
+                    statusToast = "Moved ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, amount)} to Cash Wallet (marked Self Transfer to avoid double-counting)."
+                )
+            }
+            recomputeSnapshot()
+
+            val scriptUrl = _uiState.value.profile.appsScriptUrl
+            if (scriptUrl.startsWith("https://")) {
+                syncClient.postTransactionUpdateToAppsScript(
+                    rawUrl = scriptUrl,
+                    sheetName = "Debit Card",
+                    dateIso = existing.dateIso,
+                    debit = existing.debit,
+                    credit = existing.credit,
+                    balance = existing.balance,
+                    newDescription = newDesc,
+                    newCategory = "Self Transfer",
+                    splits = emptyList(),
+                    syncSplits = false
+                )
+            }
+        }
+    }
+
+    /**
+     * 1-tap Shop Credit (Khata) settlement against a Debit Card payment row (e.g., "cleared"):
+     * Marks open Shop Credit items for the chosen shop (or all open items) as settled and marks
+     * the bank debit row as Self Transfer so original dated shop purchases are never double-counted.
+     */
+    fun settleShopCreditWithBankPayment(bankTxId: String, shopName: String? = null) {
+        viewModelScope.launch {
+            val allTxns = _uiState.value.transactions
+            val bankTx = allTxns.firstOrNull { it.id == bankTxId } ?: return@launch
+            if (bankTx.accountType != AccountType.DEBIT || bankTx.debit <= 0.0) return@launch
+
+            val openItems = allTxns.filter { tx ->
+                tx.isUnpaidShopCredit && (shopName == null || tx.fundingSource.trim().ifBlank { "Shop Credit" }.equals(shopName, ignoreCase = true))
+            }
+            if (openItems.isEmpty()) {
+                _uiState.update { it.copy(statusToast = "No unpaid Shop Credit items found to settle.") }
+                return@launch
+            }
+            val settledTotal = DayBookParserAndHygiene.round2(openItems.sumOf { it.debit })
+            val shopLabel = shopName?.takeIf { it.isNotBlank() } ?: "Shop Credit"
+            val updatedDesc = "$shopLabel (Khata Settled · ${openItems.size} item${if (openItems.size == 1) "" else "s"})"
+
+            database.markTransactionsSettled(
+                txIds = openItems.map { it.id },
+                settledByTxId = bankTx.id
+            )
+            database.updateTransactionDetails(
+                txId = bankTx.id,
+                newDescription = updatedDesc,
+                newCategory = "Self Transfer",
+                splits = emptyList(),
+                txFingerprint = bankTx.fingerprintKey()
+            )
+            database.markTransactionsSettled(
+                txIds = listOf(bankTx.id),
+                settledByTxId = DayBookParserAndHygiene.FLAG_SETTLED_SHOP_CREDIT
+            )
+
+            val updated = database.loadTransactions()
+            val cur = _uiState.value.profile.currencySymbol
+            val diff = DayBookParserAndHygiene.round2(bankTx.debit - settledTotal)
+            val diffNote = when {
+                kotlin.math.abs(diff) < 1.0 -> ""
+                diff > 0.0 -> " (${ExecutiveAnalyticsEngine.formatWholeMoney(cur, diff)} extra paid beyond open khata)"
+                else -> " (${ExecutiveAnalyticsEngine.formatWholeMoney(cur, -diff)} less than open khata)"
+            }
+            _uiState.update {
+                it.copy(
+                    transactions = updated,
+                    statusToast = "Settled ${openItems.size} $shopLabel item${if (openItems.size == 1) "" else "s"} (${ExecutiveAnalyticsEngine.formatWholeMoney(cur, settledTotal)})$diffNote — zero double-counting."
+                )
+            }
+            recomputeSnapshot()
+
+            val scriptUrl = _uiState.value.profile.appsScriptUrl
+            if (scriptUrl.startsWith("https://")) {
+                syncClient.postTransactionUpdateToAppsScript(
+                    rawUrl = scriptUrl,
+                    sheetName = "Debit Card",
+                    dateIso = bankTx.dateIso,
+                    debit = bankTx.debit,
+                    credit = bankTx.credit,
+                    balance = bankTx.balance,
+                    newDescription = updatedDesc,
+                    newCategory = "Self Transfer",
+                    splits = emptyList(),
+                    syncSplits = false
+                )
             }
         }
     }
@@ -804,10 +958,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 val iso = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
                 val sheetDate = "${today.monthValue}/${today.dayOfMonth}/${today.year}"
                 val st = _uiState.value
-                val effectiveIsDebit = if (accountType == AccountType.WIFE_CASH) true else isDebit
+                val effectiveIsDebit = if (accountType == AccountType.WIFE_CASH || accountType == AccountType.SHOP_CREDIT) true else isDebit
                 val cleanSource = when (accountType) {
                     AccountType.WIFE_CASH -> fundingSource.trim().ifBlank { "Cash (Wife)" }
                     AccountType.OTHER_BANK -> fundingSource.trim().ifBlank { "Other Bank" }
+                    AccountType.CASH_WALLET -> fundingSource.trim().ifBlank { "Cash Wallet" }
+                    AccountType.SHOP_CREDIT -> fundingSource.trim().ifBlank { "Shop Credit" }
                     else -> ""
                 }
                 val scriptUrl = st.profile.appsScriptUrl
@@ -828,6 +984,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 } else null
                 val nextBal = when (accountType) {
                     AccountType.WIFE_CASH -> 0.0
+                    AccountType.CASH_WALLET -> DayBookSyncClient.computeNextBalance(st.snapshot.cashWalletBalance, amount, effectiveIsDebit)
+                    AccountType.SHOP_CREDIT -> DayBookParserAndHygiene.round2((st.snapshot.unpaidShopCreditByShop[cleanSource] ?: 0.0) + amount)
                     AccountType.OTHER_BANK -> {
                         val prevOther = st.transactions
                             .lastOrNull {
@@ -1068,7 +1226,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         profile = st.profile,
                         transactions = st.transactions,
                         actionDelegate = createAdvisorActionDelegate(),
-                        onApprovalRequested = ::queuePendingAdvisorAction
+                        onApprovalRequested = ::queuePendingAdvisorAction,
+                        earnings = earningsCache
                     )
 
                     val generatedText: String? = when (activeBrain) {
@@ -1196,7 +1355,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             snapshot = stateAtApproval.snapshot,
                             profile = stateAtApproval.profile,
                             transactions = stateAtApproval.transactions,
-                            actionDelegate = createAdvisorActionDelegate()
+                            actionDelegate = createAdvisorActionDelegate(),
+                            earnings = earningsCache
                         ).executeApprovedTool(action.toolName, action.argumentsJson)
                     }
                 }
@@ -1314,7 +1474,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     onToolExecuting = { status ->
                         _uiState.update { it.copy(advisorThinkingStatus = status) }
                     },
-                    onApprovalRequested = ::queuePendingAdvisorAction
+                    onApprovalRequested = ::queuePendingAdvisorAction,
+                    earnings = earningsCache
                 )
 
                 var cloudFallbackNote: String? = null

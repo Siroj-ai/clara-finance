@@ -63,8 +63,10 @@ import com.personalsecretary.app.ui.theme.InkPrimary
 import com.personalsecretary.app.ui.theme.InkSecondary
 import com.personalsecretary.app.ui.theme.IrisAccent
 import com.personalsecretary.app.ui.theme.IrisSoft
+import com.personalsecretary.app.ui.theme.OchreSoft
 import com.personalsecretary.app.ui.theme.OchreWarning
 import com.personalsecretary.app.ui.theme.OlivePositive
+import com.personalsecretary.app.ui.theme.OliveSoft
 import com.personalsecretary.app.ui.theme.PaperOnInk
 import com.personalsecretary.app.ui.theme.PaperSurface
 import com.personalsecretary.app.ui.theme.StoneSurface
@@ -105,6 +107,9 @@ fun AddTransactionDialog(
     val otherBankPresets = remember {
         listOf("Other Bank", "eSewa", "Khalti", "ConnectIPS", "Nabil", "NIC Asia")
     }
+    val shopCreditPresets = remember {
+        listOf("Kirana", "Mart", "Pharmacy", "Dairy", "Tea Shop")
+    }
     val wifeCashPresets = remember {
         listOf(
             Triple("Commute", "Bus / Commute", "Transportation"),
@@ -115,7 +120,9 @@ fun AddTransactionDialog(
     }
     val isWifeCash = accountType == AccountType.WIFE_CASH
     val isOtherBank = accountType == AccountType.OTHER_BANK
-    val effectiveIsDebit = if (isWifeCash) true else isDebit
+    val isCashWallet = accountType == AccountType.CASH_WALLET
+    val isShopCredit = accountType == AccountType.SHOP_CREDIT
+    val effectiveIsDebit = if (isWifeCash || isShopCredit) true else isDebit
     val parsedTotal = amountText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
     val allocated = splits.sumOf { it.amount }
     val overAllocated = effectiveIsDebit && splitMode && parsedTotal > 0.0 && allocated > parsedTotal + 0.01
@@ -144,53 +151,79 @@ fun AddTransactionDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = InkMuted
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val sources = listOf(
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val row1 = listOf(
                         Triple(AccountType.DEBIT, "Debit", InkPrimary),
+                        Triple(AccountType.CASH_WALLET, "Cash Wallet", OlivePositive),
+                        Triple(AccountType.SHOP_CREDIT, "Shop Credit", OchreWarning)
+                    )
+                    val row2 = listOf(
                         Triple(AccountType.OTHER_BANK, "Other Bank", CobaltPrimary),
                         Triple(AccountType.WIFE_CASH, "Wife Cash", IrisAccent)
                     )
-                    sources.forEach { (type, label, activeColor) ->
-                        val selected = accountType == type
-                        Surface(
-                            shape = RoundedCornerShape(9.dp),
-                            color = if (selected) activeColor else PaperSurface,
-                            border = BorderStroke(1.dp, if (selected) activeColor else HairlineRule),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(9.dp))
-                                .clickable {
-                                    accountType = type
-                                    when (type) {
-                                        AccountType.OTHER_BANK -> pushRemote = false
-                                        AccountType.WIFE_CASH -> {
-                                            isDebit = true
-                                            splitMode = false
-                                            pushRemote = false
-                                            if (desc.isBlank()) {
-                                                desc = "Bus / Commute"
-                                                category = "Transportation"
+                    listOf(row1, row2).forEach { sourceRow ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            sourceRow.forEach { (type, label, activeColor) ->
+                                val selected = accountType == type
+                                Surface(
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (selected) activeColor else PaperSurface,
+                                    border = BorderStroke(1.dp, if (selected) activeColor else HairlineRule),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .clickable {
+                                            accountType = type
+                                            when (type) {
+                                                AccountType.OTHER_BANK -> {
+                                                    pushRemote = false
+                                                    if (fundingSource.isBlank() || fundingSource in shopCreditPresets) {
+                                                        fundingSource = "Other Bank"
+                                                    }
+                                                }
+                                                AccountType.CASH_WALLET -> {
+                                                    pushRemote = false
+                                                }
+                                                AccountType.SHOP_CREDIT -> {
+                                                    isDebit = true
+                                                    pushRemote = false
+                                                    if (fundingSource.isBlank() || fundingSource in otherBankPresets) {
+                                                        fundingSource = "Kirana"
+                                                    }
+                                                    if (category == "Salary & Income" || category == "Self Transfer") {
+                                                        category = "Groceries"
+                                                    }
+                                                }
+                                                AccountType.WIFE_CASH -> {
+                                                    isDebit = true
+                                                    splitMode = false
+                                                    pushRemote = false
+                                                    if (desc.isBlank()) {
+                                                        desc = "Bus / Commute"
+                                                        category = "Transportation"
+                                                    }
+                                                }
+                                                else -> Unit
                                             }
                                         }
-                                        else -> Unit
-                                    }
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) PaperSurface else InkSecondary,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp, vertical = 9.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
                                 }
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) PaperSurface else InkSecondary,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 6.dp, vertical = 9.dp),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            )
+                            }
                         }
                     }
                 }
@@ -228,6 +261,59 @@ fun AddTransactionDialog(
                             )
                         }
                     }
+                } else if (isCashWallet) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = OliveSoft,
+                        border = BorderStroke(1.dp, OlivePositive.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Cash in pocket (from ATM withdrawals) — logs on the exact date spent and updates your remaining Cash Wallet balance without double-counting.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkPrimary,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else if (isShopCredit) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = OchreSoft,
+                        border = BorderStroke(1.dp, OchreWarning.copy(alpha = 0.30f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Unpaid shop khata / udharo — tracks what you owe & deducts from Safe-to-Spend immediately. Settle in 1 tap when you pay from your bank!",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkPrimary,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        shopCreditPresets.forEach { shop ->
+                            AtelierFilterChip(
+                                selected = fundingSource.equals(shop, ignoreCase = true),
+                                label = shop,
+                                selectedContainerColor = OchreWarning,
+                                selectedLabelColor = PaperSurface,
+                                onClick = { fundingSource = shop }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = fundingSource,
+                        onValueChange = { fundingSource = it },
+                        label = { Text("Shop Name (e.g. Kirana, Mart)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = tfColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 } else if (isOtherBank) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -269,7 +355,7 @@ fun AddTransactionDialog(
                     )
                 }
 
-                if (!isWifeCash) {
+                if (!isWifeCash && !isShopCredit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -278,23 +364,23 @@ fun AddTransactionDialog(
                     ) {
                         AtelierFilterChip(
                             selected = isDebit,
-                            label = "Expense (Debit)",
+                            label = if (isCashWallet) "Cash Spend (Out)" else "Expense (Debit)",
                             selectedContainerColor = TerracottaAlert,
                             selectedLabelColor = PaperSurface,
                             onClick = {
                                 isDebit = true
-                                if (category == "Salary & Income") category = "Food & Dining"
+                                if (category == "Salary & Income" || category == "Self Transfer") category = "Food & Dining"
                             }
                         )
                         AtelierFilterChip(
                             selected = !isDebit,
-                            label = "Income / Load (Credit)",
+                            label = if (isCashWallet) "Cash Top-Up (In)" else "Income / Load (Credit)",
                             selectedContainerColor = OlivePositive,
                             selectedLabelColor = PaperSurface,
                             onClick = {
                                 isDebit = false
                                 splitMode = false
-                                category = if (isOtherBank) "Self Transfer" else "Salary & Income"
+                                category = if (isOtherBank || isCashWallet) "Self Transfer" else "Salary & Income"
                             }
                         )
                     }
@@ -306,6 +392,8 @@ fun AddTransactionDialog(
                         Text(
                             when {
                                 isWifeCash -> "Item (e.g. Bus / Commute, Cigarette)"
+                                isCashWallet -> if (isDebit) "Cash Spend (e.g. Vegetables, Bus)" else "Cash Load (e.g. ATM Withdrawal)"
+                                isShopCredit -> "Credit Item (e.g. Milk & Eggs, Snacks)"
                                 isOtherBank -> "Description (e.g. eSewa QR Lunch)"
                                 else -> "Description (e.g. Mart Bulk Purchase)"
                             }
@@ -404,7 +492,12 @@ fun AddTransactionDialog(
                 enabled = !overAllocated,
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isWifeCash) IrisAccent else InkPrimary,
+                    containerColor = when (accountType) {
+                        AccountType.WIFE_CASH -> IrisAccent
+                        AccountType.CASH_WALLET -> OlivePositive
+                        AccountType.SHOP_CREDIT -> OchreWarning
+                        else -> InkPrimary
+                    },
                     contentColor = PaperOnInk
                 ),
                 onClick = {
@@ -425,6 +518,8 @@ fun AddTransactionDialog(
                             accountType,
                             when (accountType) {
                                 AccountType.WIFE_CASH -> "Cash (Wife)"
+                                AccountType.CASH_WALLET -> "Cash Wallet"
+                                AccountType.SHOP_CREDIT -> fundingSource.trim().ifBlank { "Shop Credit" }
                                 AccountType.OTHER_BANK -> fundingSource.trim().ifBlank { "Other Bank" }
                                 else -> ""
                             }
@@ -445,6 +540,9 @@ fun ClarifyTransactionDialog(
     currency: String,
     hasAppsScript: Boolean,
     availableCategories: List<String>,
+    unpaidShopCreditByShop: Map<String, Double> = emptyMap(),
+    onMoveAtmToCashWallet: (() -> Unit)? = null,
+    onSettleShopCredit: ((shopName: String?) -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (description: String, category: String, splits: List<TransactionSplitItem>) -> Unit
 ) {
@@ -489,6 +587,116 @@ fun ClarifyTransactionDialog(
                     style = MaterialTheme.typography.labelLarge,
                     color = if (isDebit) TerracottaAlert else OlivePositive
                 )
+
+                // 1-Tap ATM Withdrawal -> Cash Wallet action on Debit Card outflows
+                if (tx.accountType == AccountType.DEBIT && isDebit && onMoveAtmToCashWallet != null) {
+                    val alreadyMoved = tx.settledByTxId == DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET
+                    val isAtm = DayBookParserAndHygiene.isAtmWithdrawal(tx)
+                    if (alreadyMoved) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = OliveSoft,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Moved to Cash Wallet (marked Self Transfer — zero double-counting).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OlivePositive,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    } else if (isAtm || tx.category.equals("Financial & Investments", ignoreCase = true) || tx.category.equals("Other", ignoreCase = true)) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = OliveSoft,
+                            border = BorderStroke(1.dp, OlivePositive.copy(alpha = 0.30f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (isAtm) "ATM CASH WITHDRAWAL" else "CASH WITHDRAWAL?",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OlivePositive,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Move ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, tx.debit)} to Cash Wallet so daily cash spends track on exact dates without double-counting.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkPrimary
+                                )
+                                Button(
+                                    onClick = onMoveAtmToCashWallet,
+                                    shape = RoundedCornerShape(9.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = OlivePositive,
+                                        contentColor = PaperSurface
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Move ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, tx.debit)} to Cash Wallet", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1-Tap Shop Credit (Khata) settlement on Debit Card outflows
+                if (tx.accountType == AccountType.DEBIT && isDebit && onSettleShopCredit != null && unpaidShopCreditByShop.isNotEmpty() && tx.settledByTxId != DayBookParserAndHygiene.FLAG_SETTLED_SHOP_CREDIT) {
+                    val totalOpen = DayBookParserAndHygiene.round2(unpaidShopCreditByShop.values.sum())
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = OchreSoft,
+                        border = BorderStroke(1.dp, OchreWarning.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "SETTLE SHOP CREDIT (KHATA)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = OchreWarning,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Is this payment clearing an unpaid shop khata? Marks open items settled & tags this bank debit Self Transfer.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkPrimary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                unpaidShopCreditByShop.forEach { (shop, due) ->
+                                    AtelierFilterChip(
+                                        selected = true,
+                                        label = "Settle $shop · ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, due)}",
+                                        selectedContainerColor = OchreWarning,
+                                        selectedLabelColor = PaperSurface,
+                                        onClick = { onSettleShopCredit(shop) }
+                                    )
+                                }
+                                if (unpaidShopCreditByShop.size > 1) {
+                                    AtelierFilterChip(
+                                        selected = true,
+                                        label = "Settle All · ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, totalOpen)}",
+                                        selectedContainerColor = InkPrimary,
+                                        selectedLabelColor = PaperOnInk,
+                                        onClick = { onSettleShopCredit(null) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = desc,
                     onValueChange = { desc = it },

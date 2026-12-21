@@ -241,7 +241,7 @@ class GeminiCloudAdvisorClient(
                 Strict rules:
                 - Use ONLY numbers present in the dossier or simple exact differences/percentages from them. NEVER invent transactions, amounts, or dates.
                 - Keep every field concise, executive, and specific (no generic filler like "track your expenses").
-                - When Cash (Wife) or Other Banks appear in the dossier, factor them into habit/spending advice while respecting that Cash (Wife) does not reduce Debit Card balance.
+                - When Cash Wallet (ATM cash), Unpaid Shop Credit (Khata/Udharo), Cash (Wife), or Other Banks appear in the dossier, factor them accurately into safe cash, habit/spending advice, and repayment reminders.
                 - Recommendations MUST cite real amounts/categories/deadlines from the dossier and give concrete next steps.
                 - Keep impact_label ultra-short (2-4 words, max 22 chars, e.g. "Saves Rs. 4,500", "Hold Rs. 1,400/d", "+Rs. 8k/mo") and category 1-2 words.
                 - Return valid JSON matching the requested schema.

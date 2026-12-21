@@ -31,4 +31,11 @@ internal fun fundingSourceMigrationStatements(oldVersion: Int): List<String> =
         emptyList()
     }
 
+internal fun settlementMigrationStatements(oldVersion: Int): List<String> =
+    if (oldVersion < 8) {
+        listOf("ALTER TABLE transactions ADD COLUMN settled_by_tx_id TEXT NOT NULL DEFAULT ''")
+    } else {
+        emptyList()
+    }
+
 internal const val SYNCED_ACCOUNTS_DELETE_WHERE = "account_type IN ('DEBIT', 'CREDIT')"

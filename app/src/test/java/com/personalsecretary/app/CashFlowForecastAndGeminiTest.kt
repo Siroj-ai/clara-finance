@@ -5,6 +5,8 @@ import com.personalsecretary.app.ai.GeminiCloudAdvisorClient
 import com.personalsecretary.app.ai.GeminiHttpResult
 import com.personalsecretary.app.data.AccountType
 import com.personalsecretary.app.data.CashFlowForecastEngine
+import com.personalsecretary.app.data.DayBookParserAndHygiene
+import com.personalsecretary.app.data.EarningEntry
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.FinancialHygieneReport
 import com.personalsecretary.app.data.SecretaryProfile
@@ -368,5 +370,186 @@ class CashFlowForecastAndGeminiTest {
             toolBox.executeTool(AdvisorToolBox.TOOL_QUERY_LEDGER_TOTALS, """{"account":"other_bank","direction":"debit"}""")
         ).jsonObject
         assertEquals(600.0, otherTotals["total_debit"]!!.jsonPrimitive.double, 0.01)
+    }
+
+    @Test
+    fun cashWalletAtmConversionAndShopCreditKhataSettlementPreventDoubleCounting() {
+        val baseTxns = multiMonthDebitLedger()
+        val profile = SecretaryProfile(userName = "Siroj", currencySymbol = "Rs.", monthlySpendBudget = 40_000.0)
+        val earningsSheet = listOf(
+            EarningEntry("Manghsir", "Bonus", 25_000.0),
+            EarningEntry("Poush", "Consulting", 12_000.0)
+        )
+        val baseSnap = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = baseTxns,
+            ssf = SsfSummary(),
+            earnings = earningsSheet,
+            hygiene = FinancialHygieneReport(),
+            profile = profile,
+            today = today
+        )
+
+        // 1. ATM withdrawal (Rs. 10,000) moved to Cash Wallet + Rs. 1,500 spent from Cash Wallet
+        val atmBankTx = TransactionRecord(
+            id = "atm_bank_1",
+            accountType = AccountType.DEBIT,
+            dateIso = "2026-12-13",
+            rawDate = "12/13/2026",
+            description = "ATM WDL -00423302-NABIL-NABIL",
+            normalizedDescription = "ATM WDL -00423302-NABIL-NABIL",
+            debit = 10_000.0,
+            credit = 0.0,
+            balance = baseSnap.debitBalance - 10_000.0,
+            category = "Self Transfer",
+            settledByTxId = DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET
+        )
+        assertTrue(DayBookParserAndHygiene.isAtmWithdrawal(atmBankTx))
+        assertTrue(DayBookParserAndHygiene.isSelfTransfer(atmBankTx))
+
+        val cashLoadTx = TransactionRecord(
+            id = "cash_load_1",
+            accountType = AccountType.CASH_WALLET,
+            dateIso = "2026-12-13",
+            rawDate = "12/13/2026",
+            description = "ATM Cash Load: ATM WDL -00423302-NABIL-NABIL",
+            normalizedDescription = "ATM Cash Load: ATM WDL -00423302-NABIL-NABIL",
+            debit = 0.0,
+            credit = 10_000.0,
+            balance = 10_000.0,
+            category = "Self Transfer",
+            fundingSource = "Cash Wallet",
+            settledByTxId = atmBankTx.id
+        )
+        val cashSpendTx = TransactionRecord(
+            id = "cash_spend_1",
+            accountType = AccountType.CASH_WALLET,
+            dateIso = "2026-12-14",
+            rawDate = "12/14/2026",
+            description = "Fresh Vegetables Cash",
+            normalizedDescription = "Fresh Vegetables Cash",
+            debit = 1_500.0,
+            credit = 0.0,
+            balance = 8_500.0,
+            category = "Groceries",
+            fundingSource = "Cash Wallet"
+        )
+
+        val afterCashTxns = baseTxns + listOf(atmBankTx, cashLoadTx, cashSpendTx)
+        val cashSnap = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = afterCashTxns,
+            ssf = SsfSummary(),
+            earnings = earningsSheet,
+            hygiene = FinancialHygieneReport(),
+            profile = profile,
+            today = today
+        )
+        // Net worth drops ONLY by Rs. 1,500 spent (bank -10k + cashWallet +8.5k = -1.5k), NOT Rs. 11,500!
+        assertEquals(8_500.0, cashSnap.cashWalletBalance, 0.01)
+        assertEquals(1_500.0, cashSnap.cashWalletMonthSpend, 0.01)
+        assertEquals(baseSnap.currentMonthExpense + 1_500.0, cashSnap.currentMonthExpense, 0.01)
+        assertEquals(baseSnap.netWorthEstimate - 1_500.0, cashSnap.netWorthEstimate, 0.01)
+        assertEquals(baseSnap.forecast!!.monthEnd.spentToDate + 1_500.0, cashSnap.forecast!!.monthEnd.spentToDate, 0.01)
+
+        // 2. Two unpaid Shop Credit (Khata) purchases at Kirana: Rs. 1,200 Groceries + Rs. 300 Cigarette
+        val khataGrocery = TransactionRecord(
+            id = "khata_1",
+            accountType = AccountType.SHOP_CREDIT,
+            dateIso = "2026-12-14",
+            rawDate = "12/14/2026",
+            description = "Rice & Oil",
+            normalizedDescription = "Rice & Oil",
+            debit = 1_200.0,
+            credit = 0.0,
+            balance = 0.0,
+            category = "Groceries",
+            fundingSource = "Kirana"
+        )
+        val khataCig = TransactionRecord(
+            id = "khata_2",
+            accountType = AccountType.SHOP_CREDIT,
+            dateIso = "2026-12-15",
+            rawDate = "12/15/2026",
+            description = "Cigarette pack",
+            normalizedDescription = "Cigarette pack",
+            debit = 300.0,
+            credit = 0.0,
+            balance = 0.0,
+            category = "Cigarette",
+            fundingSource = "Kirana"
+        )
+        val unpaidKhataTxns = afterCashTxns + listOf(khataGrocery, khataCig)
+        val unpaidSnap = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = unpaidKhataTxns,
+            ssf = SsfSummary(),
+            earnings = earningsSheet,
+            hygiene = FinancialHygieneReport(),
+            profile = profile,
+            today = today
+        )
+        assertEquals(1_500.0, unpaidSnap.unpaidShopCreditTotal, 0.01)
+        assertEquals(1_500.0, unpaidSnap.unpaidShopCreditByShop["Kirana"] ?: 0.0, 0.01)
+        assertEquals(300.0, unpaidSnap.tobaccoAlcohol30d, 0.01)
+        assertEquals(cashSnap.currentMonthExpense + 1_500.0, unpaidSnap.currentMonthExpense, 0.01)
+        assertEquals(cashSnap.netWorthEstimate - 1_500.0, unpaidSnap.netWorthEstimate, 0.01)
+        assertTrue(
+            "Unpaid Khata should reduce projected month-end closing balance",
+            unpaidSnap.forecast!!.monthEnd.projectedClosingDebitBalance <
+                cashSnap.forecast.monthEnd.projectedClosingDebitBalance - 1_000.0
+        )
+
+        // Verify AdvisorToolBox exposes Cash Wallet, Shop Credit, and Earnings vs Salary rows
+        val toolBox = AdvisorToolBox(
+            snapshot = unpaidSnap,
+            profile = profile,
+            transactions = unpaidKhataTxns,
+            today = today,
+            earnings = earningsSheet
+        )
+        val bsObj = json.parseToJsonElement(
+            toolBox.executeTool(AdvisorToolBox.TOOL_GET_BALANCE_SHEET, "{}")
+        ).jsonObject
+        assertEquals(8_500.0, bsObj["cash_wallet_balance"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(1_500.0, bsObj["unpaid_shop_credit_total"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(1, bsObj["unpaid_shop_credit_by_shop"]!!.jsonArray.size)
+
+        val earnObj = json.parseToJsonElement(
+            toolBox.executeTool(AdvisorToolBox.TOOL_GET_EARNINGS_ANALYSIS, "{}")
+        ).jsonObject
+        val sheetEntries = earnObj["earnings_vs_salary_sheet_entries"]!!.jsonArray
+        assertEquals(2, sheetEntries.size)
+        assertEquals("Bonus", sheetEntries[0].jsonObject["source"]!!.jsonPrimitive.content)
+
+        // 3. Settle Kirana khata with a bank "cleared" Debit row (Rs. 1,500) -> zero double-counting!
+        val clearedBankTx = TransactionRecord(
+            id = "bank_clear_1",
+            accountType = AccountType.DEBIT,
+            dateIso = "2026-12-15",
+            rawDate = "12/15/2026",
+            description = "cleared",
+            normalizedDescription = "cleared",
+            debit = 1_500.0,
+            credit = 0.0,
+            balance = atmBankTx.balance - 1_500.0,
+            category = "Self Transfer",
+            settledByTxId = DayBookParserAndHygiene.FLAG_SETTLED_SHOP_CREDIT
+        )
+        val settledTxns = afterCashTxns + listOf(
+            khataGrocery.copy(settledByTxId = clearedBankTx.id),
+            khataCig.copy(settledByTxId = clearedBankTx.id),
+            clearedBankTx
+        )
+        val settledSnap = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = settledTxns,
+            ssf = SsfSummary(),
+            earnings = earningsSheet,
+            hygiene = FinancialHygieneReport(),
+            profile = profile,
+            today = today
+        )
+        assertEquals(0.0, settledSnap.unpaidShopCreditTotal, 0.01)
+        assertTrue(settledSnap.unpaidShopCreditByShop.isEmpty())
+        // Expense and Net Worth remain IDENTICAL after settlement (bank -1.5k cancels unpaid khata -1.5k -> 0 net change)!
+        assertEquals(unpaidSnap.currentMonthExpense, settledSnap.currentMonthExpense, 0.01)
+        assertEquals(unpaidSnap.netWorthEstimate, settledSnap.netWorthEstimate, 0.01)
     }
 }

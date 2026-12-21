@@ -65,13 +65,26 @@ object CashFlowForecastEngine {
         val validOtherBankTxns = transactions
             .filter { it.accountType == AccountType.OTHER_BANK && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
             .sortedBy { it.dateIso }
+        val validCashWalletTxns = transactions
+            .filter { it.accountType == AccountType.CASH_WALLET && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
+            .sortedBy { it.dateIso }
+        val validShopCreditTxns = transactions
+            .filter { it.accountType == AccountType.SHOP_CREDIT && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
+            .sortedBy { it.dateIso }
         val validWifeCashTxns = transactions
             .filter { it.accountType == AccountType.WIFE_CASH && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
             .sortedBy { it.dateIso }
 
-        // Bank spending pool excludes Self Transfers & non-living inter-bank transfers so cash-flow
-        // runway reflects true lifestyle burn instead of bank-to-bank shuffles.
-        val consumptionBankTxns = (validDebitTxns + validOtherBankTxns)
+        val unpaidShopCreditTotal = DayBookParserAndHygiene.round2(
+            validShopCreditTxns.filter { it.isUnpaidShopCredit }.sumOf { it.debit }
+        )
+        val cashWalletBalance = DayBookParserAndHygiene.round2(
+            validCashWalletTxns.sumOf { it.credit - it.debit }
+        )
+
+        // Spending pool excludes Self Transfers (including ATM->CashWallet & Khata-settled bank rows)
+        // and non-living inter-bank transfers so cash-flow runway reflects true lifestyle burn.
+        val consumptionBankTxns = (validDebitTxns + validOtherBankTxns + validCashWalletTxns + validShopCreditTxns)
             .filterNot { DayBookParserAndHygiene.isNonConsumptionTransfer(it) }
             .sortedBy { it.dateIso }
         val allConsumptionSpendTxns = (consumptionBankTxns + validWifeCashTxns).sortedBy { it.dateIso }
@@ -212,13 +225,13 @@ object CashFlowForecastEngine {
             (projectedTotalSpend - spentToDate).coerceAtLeast(0.0)
         )
         val projectedClosingBalance = DayBookParserAndHygiene.round2(
-            currentDebitBalance + earnings.expectedRemainingIncomeThisMonth - expectedRemainingSpend
+            currentDebitBalance + earnings.expectedRemainingIncomeThisMonth - expectedRemainingSpend - unpaidShopCreditTotal
         )
         val projectedBalanceLow = DayBookParserAndHygiene.round2(
-            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 0.85) - (projectedSpendHigh - spentToDate).coerceAtLeast(0.0)
+            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 0.85) - (projectedSpendHigh - spentToDate).coerceAtLeast(0.0) - unpaidShopCreditTotal
         )
         val projectedBalanceHigh = DayBookParserAndHygiene.round2(
-            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 1.10) - (projectedSpendLow - spentToDate).coerceAtLeast(0.0)
+            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 1.10) - (projectedSpendLow - spentToDate).coerceAtLeast(0.0) - unpaidShopCreditTotal
         )
 
         val budget = profile.monthlySpendBudget.coerceAtLeast(1.0)
@@ -307,7 +320,7 @@ object CashFlowForecastEngine {
         val projectedSavings3m = DayBookParserAndHygiene.round2(horizon6.take(3).sumOf { it.projectedNet })
         val projectedSavings6m = DayBookParserAndHygiene.round2(horizon6.sumOf { it.projectedNet })
         val runwayMonths = if (baselineMonthlyExpense > 100.0) {
-            DayBookParserAndHygiene.round2((currentDebitBalance.coerceAtLeast(0.0)) / baselineMonthlyExpense)
+            DayBookParserAndHygiene.round2(((currentDebitBalance + cashWalletBalance.coerceAtLeast(0.0) - unpaidShopCreditTotal).coerceAtLeast(0.0)) / baselineMonthlyExpense)
         } else 0.0
 
         // 5. Category Velocity Drift (Current Month Projected vs 3-Month Historical Avg, including Cash (Wife) & Other Banks)
@@ -327,7 +340,7 @@ object CashFlowForecastEngine {
 
         val signature = buildDataSignature(
             validDebitTxns = validDebitTxns,
-            offSheetTxns = validOtherBankTxns + validWifeCashTxns,
+            offSheetTxns = validOtherBankTxns + validCashWalletTxns + validShopCreditTxns + validWifeCashTxns,
             ssf = ssf,
             profile = profile,
             today = today
@@ -403,6 +416,13 @@ object CashFlowForecastEngine {
             appendLine("Live Balances: Liquid Debit=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance)}, Credit Card=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.creditCardBalance)}, SSF Net Equity=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ssfSummary.netEquity)}, SSF Loan Due=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ssfSummary.totalDueAmount)}")
             if (snapshot.otherBanksBalance != 0.0 || snapshot.otherBanksMonthSpend > 0.0) {
                 appendLine("Other Banks & Wallets: Net Tracked=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.otherBanksBalance)}, Month Spend=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.otherBanksMonthSpend)}")
+            }
+            if (snapshot.cashWalletBalance != 0.0 || snapshot.cashWalletMonthSpend > 0.0) {
+                appendLine("ATM Cash Wallet (cash-in-pocket): Balance=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cashWalletBalance)}, Month Cash Spend=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cashWalletMonthSpend)}")
+            }
+            if (snapshot.unpaidShopCreditTotal > 0.0) {
+                val breakdown = snapshot.unpaidShopCreditByShop.entries.take(4).joinToString(", ") { (s, v) -> "$s=${ExecutiveAnalyticsEngine.formatMoney(cur, v)}" }
+                appendLine("Unpaid Shop Credit (Khata / Udharo — already reserved out of projected closing balance): Total=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.unpaidShopCreditTotal)} ($breakdown)")
             }
             if (snapshot.wifeCashMonthSpend > 0.0 || snapshot.wifeCash30dSpend > 0.0) {
                 appendLine("Cash (Wife — non-repayable household pocket cash for commute/cigarettes; counts in habits/categories, excluded from Debit Card balance): Month=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.wifeCashMonthSpend)}, 30d=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.wifeCash30dSpend)}")

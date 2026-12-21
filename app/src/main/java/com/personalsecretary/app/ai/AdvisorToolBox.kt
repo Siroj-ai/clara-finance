@@ -6,6 +6,7 @@ import com.google.ai.edge.litertlm.tool
 import com.personalsecretary.app.data.AccountType
 import com.personalsecretary.app.data.CashFlowForecastEngine
 import com.personalsecretary.app.data.DayBookParserAndHygiene
+import com.personalsecretary.app.data.EarningEntry
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.SecretaryDatabase
@@ -121,7 +122,8 @@ class AdvisorToolBox(
     private val today: LocalDate = LocalDate.now(),
     private val actionDelegate: AdvisorActionDelegate? = null,
     private val onToolExecuting: (String) -> Unit = {},
-    private val onApprovalRequested: (PendingAdvisorAction) -> Unit = {}
+    private val onApprovalRequested: (PendingAdvisorAction) -> Unit = {},
+    private val earnings: List<EarningEntry> = emptyList()
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val executedLock = Any()
@@ -437,7 +439,9 @@ class AdvisorToolBox(
     private fun parseAccountType(raw: String?): AccountType = when (raw?.trim()?.lowercase(Locale.US)) {
         "credit", "credit_card" -> AccountType.CREDIT
         "other_bank", "other", "wallet", "esewa", "khalti" -> AccountType.OTHER_BANK
-        "wife_cash", "cash_wife", "wife", "pocket_cash", "cash" -> AccountType.WIFE_CASH
+        "wife_cash", "cash_wife", "wife", "pocket_cash" -> AccountType.WIFE_CASH
+        "cash_wallet", "atm_cash", "cash" -> AccountType.CASH_WALLET
+        "shop_credit", "khata", "udharo", "shop" -> AccountType.SHOP_CREDIT
         else -> AccountType.DEBIT
     }
 
@@ -446,6 +450,8 @@ class AdvisorToolBox(
         "credit_card", "credit" -> tx.accountType == AccountType.CREDIT
         "other_bank", "other_banks" -> tx.accountType == AccountType.OTHER_BANK
         "wife_cash", "cash_wife" -> tx.accountType == AccountType.WIFE_CASH
+        "cash_wallet", "atm_cash" -> tx.accountType == AccountType.CASH_WALLET
+        "shop_credit", "khata", "udharo" -> tx.accountType == AccountType.SHOP_CREDIT
         else -> true
     }
 
@@ -723,6 +729,20 @@ class AdvisorToolBox(
             put("other_banks_balance", snapshot.otherBanksBalance)
             put("other_banks_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.otherBanksBalance))
             put("other_banks_month_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.otherBanksMonthSpend))
+            put("cash_wallet_balance", snapshot.cashWalletBalance)
+            put("cash_wallet_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.cashWalletBalance))
+            put("cash_wallet_month_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.cashWalletMonthSpend))
+            put("unpaid_shop_credit_total", snapshot.unpaidShopCreditTotal)
+            put("unpaid_shop_credit_total_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.unpaidShopCreditTotal))
+            put("unpaid_shop_credit_by_shop", buildJsonArray {
+                snapshot.unpaidShopCreditByShop.forEach { (shop, due) ->
+                    add(buildJsonObject {
+                        put("shop", shop)
+                        put("due", due)
+                        put("due_formatted", ExecutiveAnalyticsEngine.formatMoney(c, due))
+                    })
+                }
+            })
             put("wife_cash_month_spend", snapshot.wifeCashMonthSpend)
             put("wife_cash_month_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.wifeCashMonthSpend))
             put("wife_cash_30d_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.wifeCash30dSpend))
@@ -917,6 +937,8 @@ class AdvisorToolBox(
             put("projected_savings_6m_formatted", ExecutiveAnalyticsEngine.formatSignedMoney(cur, forecast.projectedSavings6m))
             put("wife_cash_month_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.wifeCashMonthSpend))
             put("other_banks_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.otherBanksBalance))
+            put("cash_wallet_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cashWalletBalance))
+            put("unpaid_shop_credit_total_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.unpaidShopCreditTotal))
             put("self_transfers_30d_excluded_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.selfTransfer30d))
             if (m3 != null) {
                 put("projected_3m_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, m3.projectedClosingBalance))
@@ -1014,6 +1036,19 @@ class AdvisorToolBox(
                     })
                 }
             })
+            if (earnings.isNotEmpty()) {
+                put("earnings_vs_salary_sheet_total_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.earningsTotal))
+                put("earnings_vs_salary_sheet_entries", buildJsonArray {
+                    earnings.forEach { entry ->
+                        add(buildJsonObject {
+                            put("month", entry.monthLabel)
+                            put("source", entry.source)
+                            put("amount", entry.amount)
+                            put("amount_formatted", ExecutiveAnalyticsEngine.formatMoney(cur, entry.amount))
+                        })
+                    }
+                })
+            }
         }
     }
 
@@ -1030,7 +1065,7 @@ class AdvisorToolBox(
         val acctType = parseAccountType(args.str("account_type"))
         val fundingSource = args.str("funding_source").orEmpty()
         val type = (args.str("type") ?: "debit").lowercase(Locale.US)
-        val isDebit = if (acctType == AccountType.WIFE_CASH) true else (type != "credit")
+        val isDebit = if (acctType == AccountType.WIFE_CASH || acctType == AccountType.SHOP_CREDIT) true else (type != "credit")
         val category = args.str("category")
             ?: DayBookParserAndHygiene.inferCategory(description, if (isDebit) amount else 0.0, if (isDebit) 0.0 else amount)
         val syncRemote = if (acctType == AccountType.DEBIT) {
@@ -1084,7 +1119,7 @@ class AdvisorToolBox(
                 friendlyStatus = "Querying Day Book ledger totals...",
                 params = listOf(
                     AdvisorToolParamSpec("direction", "string", "Which cash-flow side to sum: 'debit' (outflows/spending), 'credit' (inflows/receipts), or 'both'. Default 'debit'.", listOf("debit", "credit", "both")),
-                    AdvisorToolParamSpec("account", "string", "Account scope: 'all', 'debit_card', 'credit_card', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "credit_card", "other_bank", "wife_cash")),
+                    AdvisorToolParamSpec("account", "string", "Account scope: 'all', 'debit_card', 'credit_card', 'cash_wallet', 'shop_credit', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "credit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
                     AdvisorToolParamSpec("start_date", "string", "Optional inclusive start date in YYYY-MM-DD format. Omit for all-time start."),
                     AdvisorToolParamSpec("end_date", "string", "Optional inclusive end date in YYYY-MM-DD format. Omit for latest synced date."),
                     AdvisorToolParamSpec("category", "string", "Optional category substring filter (e.g. 'Salary & Income', 'Food & Dining', 'Alcohol', 'Cigarette', 'Transfers')."),
@@ -1102,7 +1137,7 @@ class AdvisorToolBox(
                     AdvisorToolParamSpec("query", "string", "Optional substring to match in description, split items, or category."),
                     AdvisorToolParamSpec("category", "string", "Optional category substring filter."),
                     AdvisorToolParamSpec("direction", "string", "Filter by 'debit', 'credit', or 'both'. Default 'both'.", listOf("debit", "credit", "both")),
-                    AdvisorToolParamSpec("account", "string", "Filter by 'all', 'debit_card', 'credit_card', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "credit_card", "other_bank", "wife_cash")),
+                    AdvisorToolParamSpec("account", "string", "Filter by 'all', 'debit_card', 'credit_card', 'cash_wallet', 'shop_credit', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "credit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
                     AdvisorToolParamSpec("start_date", "string", "Optional inclusive start date YYYY-MM-DD."),
                     AdvisorToolParamSpec("end_date", "string", "Optional inclusive end date YYYY-MM-DD."),
                     AdvisorToolParamSpec("min_amount", "number", "Optional minimum transaction amount."),
@@ -1146,7 +1181,7 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_RUN_SQL_QUERY,
-                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc financial analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'|'OTHER_BANK'|'WIFE_CASH'], funding_source, date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), transaction_splits(tx_fingerprint, splits_json, updated_at). Filter out date_iso='0000-00-00' in financial queries.",
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc financial analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'|'CASH_WALLET'|'SHOP_CREDIT'|'OTHER_BANK'|'WIFE_CASH'], funding_source, settled_by_tx_id, date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), transaction_splits(tx_fingerprint, splits_json, updated_at). Filter out date_iso='0000-00-00' in financial queries.",
                 friendlyStatus = "Running SQLite analytics query...",
                 requiresActionDelegate = true,
                 params = listOf(
@@ -1165,8 +1200,8 @@ class AdvisorToolBox(
                     AdvisorToolParamSpec("amount", "number", "Positive transaction amount in the user's currency.", required = true),
                     AdvisorToolParamSpec("type", "string", "'debit' for expense/outflow, or 'credit' for income/inflow. Default 'debit'.", listOf("debit", "credit")),
                     AdvisorToolParamSpec("category", "string", "Optional category (e.g. 'Food & Dining', 'Groceries', 'Transportation', 'Alcohol', 'Cigarette', 'Utilities & Subscriptions', 'Healthcare', 'Transfers', 'Self Transfer', 'Salary & Income', 'Financial & Investments', 'Other')."),
-                    AdvisorToolParamSpec("account_type", "string", "Funding account: 'debit_card' (primary Day Book), 'other_bank' (secondary bank/eSewa/Khalti), or 'wife_cash' (non-repayable cash from wife for commute/cigarettes). Default 'debit_card'.", listOf("debit_card", "other_bank", "wife_cash")),
-                    AdvisorToolParamSpec("funding_source", "string", "Optional bank/wallet name when account_type is 'other_bank' (e.g. 'eSewa', 'Khalti', 'Nabil Bank')."),
+                    AdvisorToolParamSpec("account_type", "string", "Funding account: 'debit_card' (primary Day Book), 'cash_wallet' (ATM cash in pocket), 'shop_credit' (unpaid shop khata/udharo), 'other_bank' (secondary bank/eSewa/Khalti), or 'wife_cash' (non-repayable cash from wife). Default 'debit_card'.", listOf("debit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
+                    AdvisorToolParamSpec("funding_source", "string", "Optional bank/wallet/shop name (e.g. 'Cash Wallet', 'Kirana', 'eSewa', 'Nabil')."),
                     AdvisorToolParamSpec("sync_to_google_sheet", "boolean", "Whether to also append this entry to Google Sheets via Apps Script (applies to debit_card only). Default true if configured.")
                 )
             ),

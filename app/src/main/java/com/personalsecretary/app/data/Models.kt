@@ -7,7 +7,9 @@ enum class AccountType {
     DEBIT,
     CREDIT,
     OTHER_BANK,
-    WIFE_CASH
+    WIFE_CASH,
+    CASH_WALLET,
+    SHOP_CREDIT
 }
 
 fun AccountType.displayLabel(fundingSource: String = ""): String = when (this) {
@@ -15,6 +17,8 @@ fun AccountType.displayLabel(fundingSource: String = ""): String = when (this) {
     AccountType.CREDIT -> "Credit Card"
     AccountType.OTHER_BANK -> fundingSource.trim().ifBlank { "Other Bank" }
     AccountType.WIFE_CASH -> fundingSource.trim().ifBlank { "Cash (Wife)" }
+    AccountType.CASH_WALLET -> fundingSource.trim().ifBlank { "Cash Wallet" }
+    AccountType.SHOP_CREDIT -> fundingSource.trim().ifBlank { "Shop Credit" }
 }
 
 @Serializable
@@ -40,10 +44,14 @@ data class TransactionRecord(
     val isBalanceAnomaly: Boolean = false,
     val balanceDiff: Double = 0.0,
     val splits: List<TransactionSplitItem> = emptyList(),
-    val fundingSource: String = ""
+    val fundingSource: String = "",
+    val settledByTxId: String = ""
 ) {
     val hasSplits: Boolean
         get() = splits.isNotEmpty()
+
+    val isUnpaidShopCredit: Boolean
+        get() = accountType == AccountType.SHOP_CREDIT && debit > 0.0 && settledByTxId.isBlank()
 
     fun fingerprintKey(): String =
         "${accountType.name}|$dateIso|${Math.round(debit * 100.0)}|${Math.round(credit * 100.0)}|${Math.round(balance * 100.0)}"
@@ -441,5 +449,10 @@ data class ExecutiveSnapshot(
     val otherBanksMonthSpend: Double = 0.0,
     val wifeCashMonthSpend: Double = 0.0,
     val wifeCash30dSpend: Double = 0.0,
-    val selfTransfer30d: Double = 0.0
+    val selfTransfer30d: Double = 0.0,
+    val cashWalletBalance: Double = 0.0,
+    val cashWalletMonthSpend: Double = 0.0,
+    val unpaidShopCreditTotal: Double = 0.0,
+    val unpaidShopCreditByShop: Map<String, Double> = emptyMap(),
+    val shopCreditMonthSpend: Double = 0.0
 )

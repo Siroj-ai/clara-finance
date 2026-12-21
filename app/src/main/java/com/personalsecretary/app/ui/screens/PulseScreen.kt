@@ -102,6 +102,7 @@ fun PulseScreen(
     onOpenClara: (String?) -> Unit,
     onOpenLedgerOverview: () -> Unit,
     onOpenLedgerForecast: () -> Unit = {},
+    onOpenLedgerFeed: () -> Unit = {},
     onOpenLedgerSsf: () -> Unit,
     onOpenBalanceGaps: (() -> Unit)? = null
 ) {
@@ -580,56 +581,86 @@ fun PulseScreen(
             }
         }
 
-        // 4A. Pocket Cash (Wife) & Other Banks Summary Ribbon (visible when active)
-        if (snapshot.wifeCashMonthSpend > 0.0 || snapshot.otherBanksMonthSpend > 0.0 || snapshot.otherBanksBalance != 0.0) {
+        // 4A. Cash Wallet, Shop Khata, Wife Cash & Other Banks Ribbon (visible when active)
+        val pocketTiles = buildList<Triple<String, String, Pair<Color, Color>>> {
+            if (snapshot.cashWalletBalance != 0.0 || snapshot.cashWalletMonthSpend > 0.0) {
+                add(
+                    Triple(
+                        "CASH WALLET",
+                        ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.cashWalletBalance),
+                        OliveSoft to OlivePositive
+                    )
+                )
+            }
+            if (snapshot.unpaidShopCreditTotal > 0.0) {
+                add(
+                    Triple(
+                        "SHOP KHATA DUE",
+                        ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.unpaidShopCreditTotal),
+                        OchreSoft to OchreWarning
+                    )
+                )
+            }
+            if (snapshot.wifeCashMonthSpend > 0.0) {
+                add(
+                    Triple(
+                        "CASH (WIFE) · MO",
+                        ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.wifeCashMonthSpend),
+                        IrisSoft to IrisAccent
+                    )
+                )
+            }
+            if (snapshot.otherBanksMonthSpend > 0.0 || snapshot.otherBanksBalance != 0.0) {
+                add(
+                    Triple(
+                        if (snapshot.otherBanksBalance > 0.0) "OTHER BANKS BAL" else "OTHER BANKS · MO",
+                        ExecutiveAnalyticsEngine.formatWholeMoney(
+                            cur,
+                            if (snapshot.otherBanksBalance > 0.0) snapshot.otherBanksBalance else snapshot.otherBanksMonthSpend
+                        ),
+                        CobaltSoft to CobaltInk
+                    )
+                )
+            }
+        }
+        if (pocketTiles.isNotEmpty()) {
             item {
                 AtelierSheet(
                     containerColor = PaperSurface,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (snapshot.wifeCashMonthSpend > 0.0) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = IrisSoft,
-                                modifier = Modifier.weight(1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pocketTiles.chunked(2).forEach { rowTiles ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                                    Text("CASH (WIFE) · MONTH", style = MaterialTheme.typography.labelSmall, color = IrisAccent)
-                                    Text(
-                                        text = ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.wifeCashMonthSpend),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = InkPrimary,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                        if (snapshot.otherBanksMonthSpend > 0.0 || snapshot.otherBanksBalance != 0.0) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = CobaltSoft,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                                    Text(
-                                        text = if (snapshot.otherBanksBalance > 0.0) "OTHER BANKS BAL" else "OTHER BANKS · MONTH",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CobaltInk
-                                    )
-                                    Text(
-                                        text = ExecutiveAnalyticsEngine.formatWholeMoney(
-                                            cur,
-                                            if (snapshot.otherBanksBalance > 0.0) snapshot.otherBanksBalance else snapshot.otherBanksMonthSpend
-                                        ),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = InkPrimary,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                rowTiles.forEach { (label, value, colors) ->
+                                    Surface(
+                                        onClick = onOpenLedgerFeed,
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = colors.first,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.second,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = value,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = InkPrimary,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

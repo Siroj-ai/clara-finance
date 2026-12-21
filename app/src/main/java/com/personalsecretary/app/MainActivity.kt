@@ -260,6 +260,10 @@ private fun ClaraAtelierAppRoot(
                             requestedLedgerSection = LedgerSection.FORECAST
                             currentTab = AtelierDestination.LEDGER
                         },
+                        onOpenLedgerFeed = {
+                            requestedLedgerSection = LedgerSection.TRANSACTIONS
+                            currentTab = AtelierDestination.LEDGER
+                        },
                         onOpenLedgerSsf = {
                             requestedLedgerSection = LedgerSection.SSF
                             currentTab = AtelierDestination.LEDGER
@@ -286,6 +290,12 @@ private fun ClaraAtelierAppRoot(
                         onOpenQuickLog = { showQuickLogDialog = true },
                         onUpdateTransaction = { txId, desc, cat, splits ->
                             viewModel.updateTransactionDetails(txId, desc, cat, splits)
+                        },
+                        onMoveAtmToCashWallet = { txId ->
+                            viewModel.moveAtmWithdrawalToCashWallet(txId)
+                        },
+                        onSettleShopCredit = { bankTxId, shopName ->
+                            viewModel.settleShopCreditWithBankPayment(bankTxId, shopName)
                         },
                         onUpdateSsfPlan = { targetMonths, lumpSum, loanRatePct, savingsRatePct ->
                             viewModel.updateSsfPlanPreferences(

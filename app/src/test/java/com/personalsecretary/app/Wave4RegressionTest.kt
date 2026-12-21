@@ -7,6 +7,7 @@ import com.personalsecretary.app.data.fundingSourceMigrationStatements
 import com.personalsecretary.app.data.isHighlightedSpendCategory
 import com.personalsecretary.app.data.legacyMentalCheckinCleanupStatements
 import com.personalsecretary.app.data.legacyRemovedModulesCleanupStatements
+import com.personalsecretary.app.data.settlementMigrationStatements
 import com.personalsecretary.app.media.isSupportedModelFileName
 import com.personalsecretary.app.ui.FileUiMetadata
 import com.personalsecretary.app.ui.inspectFilesForUi
@@ -147,6 +148,12 @@ class Wave4RegressionTest {
             fundingSourceMigrationStatements(oldVersion = 6)
         )
         assertTrue(fundingSourceMigrationStatements(oldVersion = 7).isEmpty())
+
+        assertEquals(
+            listOf("ALTER TABLE transactions ADD COLUMN settled_by_tx_id TEXT NOT NULL DEFAULT ''"),
+            settlementMigrationStatements(oldVersion = 7)
+        )
+        assertTrue(settlementMigrationStatements(oldVersion = 8).isEmpty())
         assertEquals("account_type IN ('DEBIT', 'CREDIT')", SYNCED_ACCOUNTS_DELETE_WHERE)
     }
 }

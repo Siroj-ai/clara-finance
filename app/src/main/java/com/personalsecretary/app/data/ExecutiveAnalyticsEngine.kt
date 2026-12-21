@@ -27,23 +27,39 @@ object ExecutiveAnalyticsEngine {
         val creditTxns = transactions.filter { it.accountType == AccountType.CREDIT }
         val otherBankTxns = transactions.filter { it.accountType == AccountType.OTHER_BANK }
         val wifeCashTxns = transactions.filter { it.accountType == AccountType.WIFE_CASH }
+        val cashWalletTxns = transactions.filter { it.accountType == AccountType.CASH_WALLET }
+        val shopCreditTxns = transactions.filter { it.accountType == AccountType.SHOP_CREDIT }
 
         val debitBalance = debitTxns.lastOrNull()?.balance ?: 0.0
         val creditBalance = creditTxns.lastOrNull()?.balance ?: 0.0
         val otherBanksBalance = DayBookParserAndHygiene.round2(otherBankTxns.sumOf { it.credit - it.debit })
+        val cashWalletBalance = DayBookParserAndHygiene.round2(cashWalletTxns.sumOf { it.credit - it.debit })
+        val unpaidShopItems = shopCreditTxns.filter { it.isUnpaidShopCredit }
+        val unpaidShopCreditTotal = DayBookParserAndHygiene.round2(unpaidShopItems.sumOf { it.debit })
+        val unpaidShopCreditByShop = unpaidShopItems
+            .groupBy { it.fundingSource.trim().ifBlank { "Shop Credit" } }
+            .mapValues { (_, list) -> DayBookParserAndHygiene.round2(list.sumOf { it.debit }) }
+            .entries
+            .sortedByDescending { it.value }
+            .associate { it.key to it.value }
         val earningsTotal = earnings.sumOf { it.amount }
         val earningsMonthLabel = earnings.firstOrNull()?.monthLabel.orEmpty()
 
         val netWorth = DayBookParserAndHygiene.round2(
-            debitBalance + creditBalance + otherBanksBalance.coerceAtLeast(0.0) + ssf.netEquity
+            debitBalance +
+                creditBalance +
+                cashWalletBalance.coerceAtLeast(0.0) +
+                otherBanksBalance.coerceAtLeast(0.0) -
+                unpaidShopCreditTotal +
+                ssf.netEquity
         )
 
         val activeMonthKey = currentMonthKey
         val active30Start = today.minusDays(29).format(isoFmt)
 
-        val ownBankTxns = debitTxns + otherBankTxns
+        val ownBankTxns = debitTxns + otherBankTxns + cashWalletTxns + shopCreditTxns
         val ownBankNonTransferTxns = ownBankTxns.filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }
-        val allConsumptionTxns = (debitTxns + otherBankTxns + wifeCashTxns)
+        val allConsumptionTxns = (ownBankTxns + wifeCashTxns)
             .filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }
 
         val monthTxns = ownBankNonTransferTxns.filter { it.dateIso.startsWith(activeMonthKey) }
@@ -52,6 +68,16 @@ object ExecutiveAnalyticsEngine {
 
         val otherBanksMonthSpend = DayBookParserAndHygiene.round2(
             otherBankTxns
+                .filter { it.dateIso.startsWith(activeMonthKey) && !DayBookParserAndHygiene.isSelfTransfer(it) }
+                .sumOf { it.debit }
+        )
+        val cashWalletMonthSpend = DayBookParserAndHygiene.round2(
+            cashWalletTxns
+                .filter { it.dateIso.startsWith(activeMonthKey) && !DayBookParserAndHygiene.isSelfTransfer(it) }
+                .sumOf { it.debit }
+        )
+        val shopCreditMonthSpend = DayBookParserAndHygiene.round2(
+            shopCreditTxns
                 .filter { it.dateIso.startsWith(activeMonthKey) && !DayBookParserAndHygiene.isSelfTransfer(it) }
                 .sumOf { it.debit }
         )
@@ -120,7 +146,7 @@ object ExecutiveAnalyticsEngine {
         )
         val emergencyBuffer = maxOf(profile.monthlySpendBudget, 35000.0)
         val investableSurplus = DayBookParserAndHygiene.round2(
-            (debitBalance - abs(creditBalance) - emergencyBuffer).coerceAtLeast(0.0)
+            (debitBalance + cashWalletBalance.coerceAtLeast(0.0) - abs(creditBalance) - unpaidShopCreditTotal - emergencyBuffer).coerceAtLeast(0.0)
         )
 
         // Daily Expense Analytics & Personalized Daily Coaching (14-day window)
@@ -225,6 +251,8 @@ object ExecutiveAnalyticsEngine {
         val insights = buildInsights(
             debitBalance = debitBalance,
             creditBalance = creditBalance,
+            unpaidShopCreditTotal = unpaidShopCreditTotal,
+            unpaidShopCreditByShop = unpaidShopCreditByShop,
             ssf = ssf,
             currentMonthExpense = currentMonthExpense,
             last30Expense = last30Expense,
@@ -282,7 +310,12 @@ object ExecutiveAnalyticsEngine {
             otherBanksMonthSpend = otherBanksMonthSpend,
             wifeCashMonthSpend = wifeCashMonthSpend,
             wifeCash30dSpend = wifeCash30dSpend,
-            selfTransfer30d = selfTransfer30d
+            selfTransfer30d = selfTransfer30d,
+            cashWalletBalance = cashWalletBalance,
+            cashWalletMonthSpend = cashWalletMonthSpend,
+            unpaidShopCreditTotal = unpaidShopCreditTotal,
+            unpaidShopCreditByShop = unpaidShopCreditByShop,
+            shopCreditMonthSpend = shopCreditMonthSpend
         )
     }
 
@@ -445,6 +478,8 @@ object ExecutiveAnalyticsEngine {
     private fun buildInsights(
         debitBalance: Double,
         creditBalance: Double,
+        unpaidShopCreditTotal: Double,
+        unpaidShopCreditByShop: Map<String, Double>,
         ssf: SsfSummary,
         currentMonthExpense: Double,
         last30Expense: Double,
@@ -532,6 +567,20 @@ object ExecutiveAnalyticsEngine {
             )
         }
 
+        if (unpaidShopCreditTotal >= 500.0) {
+            val shopBreakdown = unpaidShopCreditByShop.entries.take(3).joinToString(", ") { (shop, amt) ->
+                "$shop: ${formatMoney(cur, amt)}"
+            }
+            list += ExecutiveInsight(
+                id = "shop_credit_due",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.CAUTION,
+                title = "Unpaid Shop Credit (Khata): ${formatMoney(cur, unpaidShopCreditTotal)}",
+                detail = "Open shop dues ($shopBreakdown) are deducted from your true net worth and safe cash buffer.",
+                recommendation = "When you clear the shop from your bank, tap that debit row in Ledger -> Feed and choose 'Settle Khata' to clear dues without double-counting."
+            )
+        }
+
         if (ssf.refundableAmount > 0 && ssf.totalDueAmount > 0) {
             list += ExecutiveInsight(
                 id = "ssf_position",
@@ -579,6 +628,13 @@ object ExecutiveAnalyticsEngine {
         sb.appendLine("- Liquid Debit Balance: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus (after CC & monthly buffer): ${formatMoney(c, snapshot.investableSurplus)}")
         if (snapshot.otherBanksBalance != 0.0 || snapshot.otherBanksMonthSpend > 0.0) {
             sb.appendLine("- Other Banks & Wallets: Net Tracked Balance ${formatMoney(c, snapshot.otherBanksBalance)} | Month Spend ${formatMoney(c, snapshot.otherBanksMonthSpend)}")
+        }
+        if (snapshot.cashWalletBalance != 0.0 || snapshot.cashWalletMonthSpend > 0.0) {
+            sb.appendLine("- ATM Cash Wallet (cash-in-pocket): Balance ${formatMoney(c, snapshot.cashWalletBalance)} | Month Cash Spend ${formatMoney(c, snapshot.cashWalletMonthSpend)}")
+        }
+        if (snapshot.unpaidShopCreditTotal > 0.0 || snapshot.shopCreditMonthSpend > 0.0) {
+            val shopBreakdown = snapshot.unpaidShopCreditByShop.entries.take(4).joinToString(", ") { (k, v) -> "$k: ${formatMoney(c, v)}" }
+            sb.appendLine("- Shop Credit (Khata / Udharo): Unpaid Dues ${formatMoney(c, snapshot.unpaidShopCreditTotal)}${if (shopBreakdown.isNotBlank()) " ($shopBreakdown)" else ""} | Month Khata Spend ${formatMoney(c, snapshot.shopCreditMonthSpend)}")
         }
         if (snapshot.wifeCashMonthSpend > 0.0 || snapshot.wifeCash30dSpend > 0.0) {
             sb.appendLine("- Cash (Wife — non-repayable pocket cash for commute/cigarettes; tracked in habits & categories without reducing primary Debit Card balance): Month ${formatMoney(c, snapshot.wifeCashMonthSpend)} | 30d ${formatMoney(c, snapshot.wifeCash30dSpend)}")
@@ -715,6 +771,8 @@ object ExecutiveAnalyticsEngine {
             AccountType.CREDIT -> "[CC] "
             AccountType.OTHER_BANK -> "[${tx.accountType.displayLabel(tx.fundingSource)}] "
             AccountType.WIFE_CASH -> "[Cash·Wife] "
+            AccountType.CASH_WALLET -> "[CashWallet] "
+            AccountType.SHOP_CREDIT -> if (tx.isUnpaidShopCredit) "[Khata·${tx.fundingSource.ifBlank { "Shop" }}·UNPAID] " else "[Khata·${tx.fundingSource.ifBlank { "Shop" }}·Settled] "
         }
         return "  * ${tx.dateIso} | $acct${tx.normalizedDescription.ifBlank { "(blank)" }.take(34)} | $kind | ${tx.category}"
     }

@@ -99,6 +99,7 @@ import com.personalsecretary.app.ui.theme.MutedOnInk
 import com.personalsecretary.app.ui.theme.OchreSoft
 import com.personalsecretary.app.ui.theme.OchreWarning
 import com.personalsecretary.app.ui.theme.OlivePositive
+import com.personalsecretary.app.ui.theme.OliveSoft
 import com.personalsecretary.app.ui.theme.PaperOnInk
 import com.personalsecretary.app.ui.theme.PaperSurface
 import com.personalsecretary.app.ui.theme.StoneSurface
@@ -137,6 +138,8 @@ fun LedgerScreen(
     onRefreshForecast: () -> Unit = {},
     onOpenQuickLog: () -> Unit,
     onUpdateTransaction: (txId: String, description: String, category: String, splits: List<TransactionSplitItem>) -> Unit,
+    onMoveAtmToCashWallet: (txId: String) -> Unit = {},
+    onSettleShopCredit: (bankTxId: String, shopName: String?) -> Unit = { _, _ -> },
     onUpdateSsfPlan: (targetMonths: Int, lumpSum: Double, loanRatePct: Double, savingsRatePct: Double) -> Unit,
     onAskClaraAboutDailyExpenses: () -> Unit,
     onAskClaraAboutForecast: () -> Unit = {},
@@ -198,6 +201,8 @@ fun LedgerScreen(
                         tx.category.equals("Other", ignoreCase = true)
                     "DEBIT" -> tx.debit > 0.0
                     "CREDIT" -> tx.credit > 0.0
+                    "CASH" -> tx.accountType == AccountType.CASH_WALLET
+                    "KHATA" -> tx.accountType == AccountType.SHOP_CREDIT
                     "POCKET" -> tx.accountType == AccountType.WIFE_CASH || tx.accountType == AccountType.OTHER_BANK
                     "ANOMALY" -> tx.isBalanceAnomaly
                     else -> true
@@ -677,7 +682,9 @@ fun LedgerScreen(
                                 "ALL" to "All",
                                 "DEBIT" to "Debits",
                                 "CREDIT" to "Credits",
-                                "POCKET" to "Cash / Other",
+                                "CASH" to "Cash Wallet",
+                                "KHATA" to "Shop Khata",
+                                "POCKET" to "Wife / Other",
                                 "UNCAT" to "Uncat.",
                                 "ANOMALY" to "Gaps"
                             ).forEach { (key, label) ->
@@ -813,6 +820,15 @@ fun LedgerScreen(
             currency = cur,
             hasAppsScript = profile.appsScriptUrl.startsWith("https://"),
             availableCategories = sheetCategories,
+            unpaidShopCreditByShop = snapshot.unpaidShopCreditByShop,
+            onMoveAtmToCashWallet = {
+                editingTx = null
+                onMoveAtmToCashWallet(target.id)
+            },
+            onSettleShopCredit = { shopName ->
+                editingTx = null
+                onSettleShopCredit(target.id, shopName)
+            },
             onDismiss = { editingTx = null },
             onSave = { newDesc, newCat, splits ->
                 editingTx = null
@@ -902,6 +918,11 @@ private fun EditorialTransactionRow(
                 )
                 val sourceBadge: Pair<String, Pair<Color, Color>>? = when {
                     tx.accountType == AccountType.WIFE_CASH -> "Cash · Wife" to (IrisSoft to IrisAccent)
+                    tx.accountType == AccountType.CASH_WALLET -> "Cash Wallet" to (OliveSoft to OlivePositive)
+                    tx.accountType == AccountType.SHOP_CREDIT && tx.isUnpaidShopCredit ->
+                        "Khata · ${tx.fundingSource.ifBlank { "Shop" }}" to (OchreSoft to OchreWarning)
+                    tx.accountType == AccountType.SHOP_CREDIT ->
+                        "Khata · Settled" to (OliveSoft to OlivePositive)
                     tx.accountType == AccountType.OTHER_BANK -> tx.accountType.displayLabel(tx.fundingSource) to (CobaltSoft to CobaltInk)
                     DayBookParserAndHygiene.isSelfTransfer(tx) -> "Self Transfer" to (StoneSurface to InkMuted)
                     else -> null
@@ -926,7 +947,9 @@ private fun EditorialTransactionRow(
                 text = buildString {
                     append(if (tx.hasSplits) "Split (${tx.splits.size} items)" else tx.category)
                     if (isUncat && !tx.hasSplits) append(" · Tap to label")
-                    else if (tx.autoCategorized && !tx.hasSplits) append(" · auto")
+                    else if (DayBookParserAndHygiene.isAtmWithdrawal(tx) && tx.settledByTxId != DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET) {
+                        append(" · Tap for Cash Wallet")
+                    } else if (tx.autoCategorized && !tx.hasSplits) append(" · auto")
                     if (tx.accountType == AccountType.CREDIT) append(" · CC")
                 },
                 style = MaterialTheme.typography.bodySmall,
@@ -963,13 +986,14 @@ private fun EditorialTransactionRow(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = if (tx.accountType == AccountType.WIFE_CASH) {
-                    "Off-bank cash"
-                } else {
-                    "Bal ${ExecutiveAnalyticsEngine.formatMoney(currency, tx.balance)}"
+                text = when {
+                    tx.accountType == AccountType.WIFE_CASH -> "Off-bank cash"
+                    tx.accountType == AccountType.SHOP_CREDIT && tx.isUnpaidShopCredit -> "Unpaid khata"
+                    tx.accountType == AccountType.SHOP_CREDIT -> "Settled"
+                    else -> "Bal ${ExecutiveAnalyticsEngine.formatMoney(currency, tx.balance)}"
                 },
                 style = MaterialTheme.typography.labelSmall,
-                color = InkMuted
+                color = if (tx.isUnpaidShopCredit) OchreWarning else InkMuted
             )
         }
     }

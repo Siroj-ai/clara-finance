@@ -16,7 +16,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.PersonalSecretary"
         android:enableOnBackInvokedCallback="true"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
 
         <!-- Required for LiteRT-LM GPU backend acceleration on Snapdragon 8 Elite (OnePlus 13) -->
         <uses-native-library

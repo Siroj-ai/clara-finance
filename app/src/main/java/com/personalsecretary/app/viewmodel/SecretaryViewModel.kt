@@ -20,6 +20,7 @@ import com.personalsecretary.app.data.AccountType
 import com.personalsecretary.app.data.CashFlowForecastEngine
 import com.personalsecretary.app.data.ChatMessage
 import com.personalsecretary.app.data.ChatRole
+import com.personalsecretary.app.data.ClientDealRecord
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.DayBookSyncClient
 import com.personalsecretary.app.data.EarningEntry
@@ -27,6 +28,7 @@ import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.FinancialHygieneReport
 import com.personalsecretary.app.data.GeminiForecastReport
+import com.personalsecretary.app.data.IpoHoldRecord
 import com.personalsecretary.app.data.LedgerQueryEngine
 import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
@@ -35,6 +37,7 @@ import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.data.TransactionSplitItem
 import com.personalsecretary.app.data.displayLabel
+import com.personalsecretary.app.data.sheetTabNameOrNull
 import com.personalsecretary.app.media.SecretaryMediaStore
 import com.personalsecretary.app.update.OtaUpdateManager
 import com.personalsecretary.app.update.OtaUpdateState
@@ -142,6 +145,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var ssfCache = SsfSummary()
     private var earningsCache = emptyList<EarningEntry>()
     private var hygieneCache = FinancialHygieneReport()
+    private var ipoHoldsCache = emptyList<IpoHoldRecord>()
+    private var clientDealsCache = emptyList<ClientDealRecord>()
     private var lastDayBookSyncMillis: Long = 0L
 
     private var generationJob: Job? = null
@@ -182,6 +187,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             ssfCache = database.loadSsfSummary()
             earningsCache = database.loadEarnings()
             hygieneCache = database.loadHygieneReport()
+            ipoHoldsCache = database.loadIpoHolds()
+            clientDealsCache = database.loadClientDeals()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
             val chat = database.loadChatMessages(80)
             val briefing = database.loadLatestBriefing()
@@ -229,9 +236,30 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             ssf = ssfCache,
             earnings = earningsCache,
             hygiene = hygieneCache,
-            profile = current.profile
+            profile = current.profile,
+            ipoHolds = ipoHoldsCache,
+            clientDeals = clientDealsCache
         )
         _uiState.update { it.copy(snapshot = snap) }
+    }
+
+    private fun mergeDetectedIpoHolds(detected: List<IpoHoldRecord>): List<IpoHoldRecord> {
+        if (detected.isEmpty()) return ipoHoldsCache
+        val byKey = LinkedHashMap<String, IpoHoldRecord>()
+        ipoHoldsCache.forEach { h ->
+            val k = h.sourceTxFingerprint.ifBlank { h.id }
+            byKey[k] = h
+        }
+        detected.forEach { fresh ->
+            val k = fresh.sourceTxFingerprint.ifBlank { fresh.id }
+            val existing = byKey[k]
+            if (existing == null) {
+                byKey[k] = fresh
+            } else if (existing.isActive && fresh.isReleased) {
+                byKey[k] = existing.copy(status = "RELEASED", resolvedDateIso = fresh.resolvedDateIso)
+            }
+        }
+        return byKey.values.sortedByDescending { it.appliedDateIso }
     }
 
     fun onForegroundResume() {
@@ -295,8 +323,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             )
             val updated = database.loadTransactions()
             val scriptUrl = _uiState.value.profile.appsScriptUrl
-            val isSheetAccount = existing?.accountType == AccountType.DEBIT || existing?.accountType == AccountType.CREDIT
-            val shouldSyncRemote = isSheetAccount && scriptUrl.startsWith("https://")
+            val remoteSheetName = existing?.accountType?.sheetTabNameOrNull()
+            val shouldSyncRemote = remoteSheetName != null && scriptUrl.startsWith("https://")
             val splitSuffix = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
             _uiState.update {
                 it.copy(
@@ -310,9 +338,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             }
             recomputeSnapshot()
 
-            if (existing != null && shouldSyncRemote) {
+            if (existing != null && remoteSheetName != null && shouldSyncRemote) {
                 val isDebitSheet = existing.accountType == AccountType.DEBIT
-                val sheetName = if (isDebitSheet) "Debit Card" else "Credit Card"
                 val remoteDesc = if (isDebitSheet) {
                     cleanDesc
                 } else {
@@ -320,7 +347,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 val res = syncClient.postTransactionUpdateToAppsScript(
                     rawUrl = scriptUrl,
-                    sheetName = sheetName,
+                    sheetName = remoteSheetName,
                     dateIso = existing.dateIso,
                     debit = existing.debit,
                     credit = existing.credit,
@@ -391,6 +418,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 ssfCache = bundle.ssfSummary
                 earningsCache = bundle.earnings
                 hygieneCache = bundle.hygieneReport
+                val mergedHolds = mergeDetectedIpoHolds(bundle.detectedIpoHolds)
+                if (mergedHolds != ipoHoldsCache) {
+                    ipoHoldsCache = mergedHolds
+                    database.saveIpoHolds(mergedHolds)
+                }
                 val label = if (silent) "Auto-synced" else "Synced"
                 _uiState.update {
                     it.copy(
@@ -493,13 +525,18 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 else -> ""
             }
             val scriptUrl = _uiState.value.profile.appsScriptUrl
-            val shouldAttemptRemote = accountType == AccountType.DEBIT && pushRemote && scriptUrl.startsWith("https://")
+            val targetSheetTab = accountType.sheetTabNameOrNull()
+            val supportsRemotePush = accountType == AccountType.DEBIT ||
+                accountType == AccountType.SIDDHARTHA ||
+                accountType == AccountType.MYRA_NABIL
+            val shouldAttemptRemote = supportsRemotePush && targetSheetTab != null && pushRemote && scriptUrl.startsWith("https://")
             val remoteRefresh = if (shouldAttemptRemote) syncClient.syncFromAppsScript(scriptUrl) else null
-            val refreshedDebitBalance = remoteRefresh?.getOrNull()?.transactions
-                ?.lastOrNull { it.accountType == AccountType.DEBIT }?.balance
+            val refreshedSheetBalance = remoteRefresh?.getOrNull()?.transactions
+                ?.lastOrNull { it.accountType == accountType && (accountType != AccountType.SIDDHARTHA || it.balance != 0.0) }
+                ?.balance
                 ?.takeIf { it.isFinite() }
                 ?: if (remoteRefresh?.isSuccess == true) 0.0 else null
-            val remotePreflight = if (accountType == AccountType.DEBIT) {
+            val remotePreflight = if (supportsRemotePush) {
                 DayBookSyncClient.manualWritePreflight(
                     pushRemote = pushRemote,
                     rawUrl = scriptUrl,
@@ -525,9 +562,23 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         }?.balance ?: 0.0
                     DayBookSyncClient.computeNextBalance(prevOther, amount, effectiveIsDebit)
                 }
+                AccountType.SIDDHARTHA -> {
+                    val currentBal = DayBookSyncClient.resolveStartingBalance(
+                        refreshedSheetBalance,
+                        _uiState.value.snapshot.siddharthaBalance
+                    )
+                    DayBookSyncClient.computeNextBalance(currentBal, amount, effectiveIsDebit)
+                }
+                AccountType.MYRA_NABIL -> {
+                    val currentBal = DayBookSyncClient.resolveStartingBalance(
+                        refreshedSheetBalance,
+                        _uiState.value.snapshot.myraNabilBalance
+                    )
+                    DayBookSyncClient.computeNextBalance(currentBal, amount, effectiveIsDebit)
+                }
                 else -> {
                     val currentBal = DayBookSyncClient.resolveStartingBalance(
-                        refreshedDebitBalance,
+                        refreshedSheetBalance,
                         _uiState.value.snapshot.debitBalance
                     )
                     DayBookSyncClient.computeNextBalance(currentBal, amount, effectiveIsDebit)
@@ -581,10 +632,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(transactions = updated, statusToast = initialToast) }
             recomputeSnapshot()
 
-            if (shouldAttemptRemote && remotePreflight?.shouldPushRemote == true && remoteRefresh?.isSuccess == true) {
+            if (shouldAttemptRemote && targetSheetTab != null && remotePreflight?.shouldPushRemote == true && remoteRefresh?.isSuccess == true) {
                 val res = syncClient.postTransactionToAppsScript(
                     rawUrl = scriptUrl,
-                    sheetName = "Debit Card",
+                    sheetName = targetSheetTab,
                     dateDisplay = sheetDate,
                     description = cleanBaseDesc,
                     amount = amount,
@@ -620,7 +671,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     fun moveAtmWithdrawalToCashWallet(txId: String) {
         viewModelScope.launch {
             val existing = _uiState.value.transactions.firstOrNull { it.id == txId } ?: return@launch
-            if (existing.accountType != AccountType.DEBIT || existing.debit <= 0.0) return@launch
+            val isBank = existing.accountType == AccountType.DEBIT ||
+                existing.accountType == AccountType.SIDDHARTHA ||
+                existing.accountType == AccountType.MYRA_NABIL
+            if (!isBank || existing.debit <= 0.0) return@launch
             if (existing.settledByTxId == DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET) {
                 _uiState.update { it.copy(statusToast = "This ATM withdrawal is already in your Cash Wallet.") }
                 return@launch
@@ -665,10 +719,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             recomputeSnapshot()
 
             val scriptUrl = _uiState.value.profile.appsScriptUrl
-            if (scriptUrl.startsWith("https://")) {
+            val remoteTab = existing.accountType.sheetTabNameOrNull()
+            if (remoteTab != null && scriptUrl.startsWith("https://")) {
                 syncClient.postTransactionUpdateToAppsScript(
                     rawUrl = scriptUrl,
-                    sheetName = "Debit Card",
+                    sheetName = remoteTab,
                     dateIso = existing.dateIso,
                     debit = existing.debit,
                     credit = existing.credit,
@@ -683,7 +738,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /**
-     * 1-tap Shop Credit (Khata) settlement against a Debit Card payment row (e.g., "cleared"):
+     * 1-tap Shop Credit (Khata) settlement against a Debit Card / Siddhartha / Myra payment row:
      * Marks open Shop Credit items for the chosen shop (or all open items) as settled and marks
      * the bank debit row as Self Transfer so original dated shop purchases are never double-counted.
      */
@@ -691,7 +746,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val allTxns = _uiState.value.transactions
             val bankTx = allTxns.firstOrNull { it.id == bankTxId } ?: return@launch
-            if (bankTx.accountType != AccountType.DEBIT || bankTx.debit <= 0.0) return@launch
+            val isBank = bankTx.accountType == AccountType.DEBIT ||
+                bankTx.accountType == AccountType.SIDDHARTHA ||
+                bankTx.accountType == AccountType.MYRA_NABIL
+            if (!isBank || bankTx.debit <= 0.0) return@launch
 
             val openItems = allTxns.filter { tx ->
                 tx.isUnpaidShopCredit && (shopName == null || tx.fundingSource.trim().ifBlank { "Shop Credit" }.equals(shopName, ignoreCase = true))
@@ -737,10 +795,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             recomputeSnapshot()
 
             val scriptUrl = _uiState.value.profile.appsScriptUrl
-            if (scriptUrl.startsWith("https://")) {
+            val remoteTab = bankTx.accountType.sheetTabNameOrNull()
+            if (remoteTab != null && scriptUrl.startsWith("https://")) {
                 syncClient.postTransactionUpdateToAppsScript(
                     rawUrl = scriptUrl,
-                    sheetName = "Debit Card",
+                    sheetName = remoteTab,
                     dateIso = bankTx.dateIso,
                     debit = bankTx.debit,
                     credit = bankTx.credit,
@@ -749,6 +808,260 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     newCategory = "Self Transfer",
                     splits = emptyList(),
                     syncSplits = false
+                )
+            }
+        }
+    }
+
+    /**
+     * Records an active Nepal C-ASBA IPO Hold (e.g. Rs. 1,000 blocked until allotment)
+     * so Net Worth stays accurate without inflating spending or overstating spendable cash.
+     */
+    fun trackIpoHold(
+        companyName: String,
+        holdAmount: Double,
+        feeAmount: Double = 5.0,
+        accountType: AccountType = AccountType.DEBIT,
+        appliedDateIso: String = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE),
+        sourceTxFingerprint: String = ""
+    ) {
+        if (holdAmount <= 0.0) return
+        viewModelScope.launch {
+            val cleanCompany = companyName.trim().ifBlank { "IPO Application" }
+            val record = IpoHoldRecord(
+                id = "ipo_${UUID.randomUUID().toString().take(8)}",
+                companyName = cleanCompany,
+                appliedDateIso = appliedDateIso,
+                holdAmount = DayBookParserAndHygiene.round2(holdAmount),
+                feeAmount = DayBookParserAndHygiene.round2(feeAmount),
+                accountType = accountType,
+                sourceTxFingerprint = sourceTxFingerprint,
+                status = "ACTIVE"
+            )
+            val updated = (listOf(record) + ipoHoldsCache.filterNot {
+                sourceTxFingerprint.isNotBlank() && it.sourceTxFingerprint == sourceTxFingerprint
+            }).sortedByDescending { it.appliedDateIso }
+            ipoHoldsCache = updated
+            database.saveIpoHolds(updated)
+            val cur = _uiState.value.profile.currencySymbol
+            _uiState.update {
+                it.copy(statusToast = "Tracking ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, holdAmount)} IPO Hold for $cleanCompany.")
+            }
+            recomputeSnapshot()
+        }
+    }
+
+    /**
+     * 1-tap IPO result resolution:
+     * allotted = true -> converts blocked cash to IPO Shares Portfolio (asset, zero lifestyle spend).
+     * allotted = false -> marks hold Released (unblocked back into bank balance, zero fake income).
+     */
+    fun resolveIpoHold(holdId: String, allotted: Boolean) {
+        viewModelScope.launch {
+            val todayIso = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+            val target = ipoHoldsCache.firstOrNull { it.id == holdId } ?: return@launch
+            val newStatus = if (allotted) "ALLOTTED" else "RELEASED"
+            val updated = ipoHoldsCache.map {
+                if (it.id == holdId) it.copy(status = newStatus, resolvedDateIso = todayIso) else it
+            }
+            ipoHoldsCache = updated
+            database.saveIpoHolds(updated)
+            val cur = _uiState.value.profile.currencySymbol
+            val msg = if (allotted) {
+                "${target.companyName} (${ExecutiveAnalyticsEngine.formatWholeMoney(cur, target.holdAmount)}) marked Allotted — moved to IPO Shares Portfolio."
+            } else {
+                "${target.companyName} (${ExecutiveAnalyticsEngine.formatWholeMoney(cur, target.holdAmount)}) marked Not Allotted — hold released."
+            }
+            _uiState.update { it.copy(statusToast = msg) }
+            recomputeSnapshot()
+        }
+    }
+
+    /**
+     * Creates a Client Pass-Through Deal (e.g. Namaste Travel Pvt Ltd booking) from a bank Credit row:
+     * Excludes gross client payment from fake salary/income, reserves Party + Office payable as Escrow
+     * out of True Spendable Cash, and tracks only your net margin as Side Income.
+     */
+    fun createClientDealFromCredit(
+        txId: String,
+        clientName: String,
+        partyName: String,
+        expectedPartyPayable: Double,
+        expectedOfficeShare: Double
+    ) {
+        viewModelScope.launch {
+            val tx = _uiState.value.transactions.firstOrNull { it.id == txId } ?: return@launch
+            if (tx.credit <= 0.0) return@launch
+            val dealId = "deal_${UUID.randomUUID().toString().take(8)}"
+            val cleanClient = clientName.trim().ifBlank { tx.normalizedDescription.ifBlank { "Client Booking" } }
+            val cleanParty = partyName.trim().ifBlank { "Namaste Travel Pvt Ltd" }
+            val deal = ClientDealRecord(
+                id = dealId,
+                clientName = cleanClient,
+                partyName = cleanParty,
+                createdDateIso = tx.dateIso,
+                clientReceived = DayBookParserAndHygiene.round2(tx.credit),
+                expectedPartyPayable = DayBookParserAndHygiene.round2(expectedPartyPayable.coerceAtLeast(0.0)),
+                expectedOfficeShare = DayBookParserAndHygiene.round2(expectedOfficeShare.coerceAtLeast(0.0)),
+                status = if (expectedPartyPayable + expectedOfficeShare <= 0.0) "SETTLED" else "OPEN"
+            )
+            val updatedDeals = listOf(deal) + clientDealsCache
+            clientDealsCache = updatedDeals
+            database.saveClientDeals(updatedDeals)
+            database.updateTransactionDealLink(
+                txId = tx.id,
+                dealId = dealId,
+                dealRole = "CLIENT_RECEIPT",
+                newCategory = "Client Pass-Through"
+            )
+            val updatedTxns = database.loadTransactions()
+            val cur = _uiState.value.profile.currencySymbol
+            _uiState.update {
+                it.copy(
+                    transactions = updatedTxns,
+                    statusToast = "Client Deal '$cleanClient': Escrow ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, deal.payableRemaining)} reserved; est. margin ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, deal.projectedNetMargin)}."
+                )
+            }
+            recomputeSnapshot()
+
+            val scriptUrl = _uiState.value.profile.appsScriptUrl
+            val remoteTab = tx.accountType.sheetTabNameOrNull()
+            if (remoteTab != null && scriptUrl.startsWith("https://")) {
+                syncClient.postTransactionUpdateToAppsScript(
+                    rawUrl = scriptUrl,
+                    sheetName = remoteTab,
+                    dateIso = tx.dateIso,
+                    debit = tx.debit,
+                    credit = tx.credit,
+                    balance = tx.balance,
+                    newDescription = tx.normalizedDescription.ifBlank { tx.description },
+                    newCategory = "Client Pass-Through",
+                    splits = emptyList(),
+                    syncSplits = false
+                )
+            }
+        }
+    }
+
+    /**
+     * Links a bank Debit (e.g. Namaste Travel Pvt Ltd remittance or office share) or additional Client Credit
+     * to an existing Client Deal so pass-through payments NEVER inflate personal expenses or income.
+     */
+    fun linkTransactionToClientDeal(txId: String, dealId: String, role: String) {
+        viewModelScope.launch {
+            val tx = _uiState.value.transactions.firstOrNull { it.id == txId } ?: return@launch
+            val existingDeal = clientDealsCache.firstOrNull { it.id == dealId } ?: return@launch
+            val amount = if (role == "CLIENT_RECEIPT") tx.credit else tx.debit
+            if (amount <= 0.0) return@launch
+
+            val updatedDeal = when (role) {
+                "CLIENT_RECEIPT" -> existingDeal.copy(
+                    clientReceived = DayBookParserAndHygiene.round2(existingDeal.clientReceived + amount)
+                )
+                "OFFICE_SHARE" -> existingDeal.copy(
+                    actualOfficePaid = DayBookParserAndHygiene.round2(existingDeal.actualOfficePaid + amount)
+                )
+                else -> existingDeal.copy(
+                    actualPartyPaid = DayBookParserAndHygiene.round2(existingDeal.actualPartyPaid + amount)
+                )
+            }.let { d ->
+                if (d.totalActualRemittance >= d.totalExpectedRemittance - 0.5 && d.totalExpectedRemittance > 0.0) {
+                    d.copy(status = "SETTLED")
+                } else d
+            }
+
+            val updatedDeals = clientDealsCache.map { if (it.id == dealId) updatedDeal else it }
+            clientDealsCache = updatedDeals
+            database.saveClientDeals(updatedDeals)
+            database.updateTransactionDealLink(
+                txId = tx.id,
+                dealId = dealId,
+                dealRole = role,
+                newCategory = "Client Pass-Through"
+            )
+            val updatedTxns = database.loadTransactions()
+            val cur = _uiState.value.profile.currencySymbol
+            _uiState.update {
+                it.copy(
+                    transactions = updatedTxns,
+                    statusToast = "Linked to '${updatedDeal.clientName}' — net profit now ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, updatedDeal.realizedNetMargin)} (excluded from personal spend)."
+                )
+            }
+            recomputeSnapshot()
+
+            val scriptUrl = _uiState.value.profile.appsScriptUrl
+            val remoteTab = tx.accountType.sheetTabNameOrNull()
+            if (remoteTab != null && scriptUrl.startsWith("https://")) {
+                syncClient.postTransactionUpdateToAppsScript(
+                    rawUrl = scriptUrl,
+                    sheetName = remoteTab,
+                    dateIso = tx.dateIso,
+                    debit = tx.debit,
+                    credit = tx.credit,
+                    balance = tx.balance,
+                    newDescription = tx.normalizedDescription.ifBlank { tx.description },
+                    newCategory = "Client Pass-Through",
+                    splits = emptyList(),
+                    syncSplits = false
+                )
+            }
+        }
+    }
+
+    fun markClientDealSettled(dealId: String) {
+        viewModelScope.launch {
+            val updatedDeals = clientDealsCache.map {
+                if (it.id == dealId) it.copy(status = "SETTLED") else it
+            }
+            clientDealsCache = updatedDeals
+            database.saveClientDeals(updatedDeals)
+            _uiState.update { it.copy(statusToast = "Client Deal marked Settled.") }
+            recomputeSnapshot()
+        }
+    }
+
+    /**
+     * 1-tap balance calibration anchor (especially for Siddhartha Bank whose emails omit Available Balance).
+     */
+    fun calibrateBankBalance(accountType: AccountType, targetBalance: Double) {
+        viewModelScope.launch {
+            val tabName = accountType.sheetTabNameOrNull() ?: return@launch
+            val today = LocalDate.now()
+            val iso = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+            val sheetDate = "${today.monthValue}/${today.dayOfMonth}/${today.year}"
+            val desc = "Balance Anchor (${accountType.displayLabel()} Verified)"
+            val anchor = TransactionRecord(
+                id = "anchor_${UUID.randomUUID().toString().take(8)}",
+                accountType = accountType,
+                dateIso = iso,
+                rawDate = sheetDate,
+                description = desc,
+                normalizedDescription = desc,
+                debit = 0.0,
+                credit = 0.0,
+                balance = DayBookParserAndHygiene.round2(targetBalance),
+                category = "Self Transfer",
+                fundingSource = accountType.displayLabel()
+            )
+            database.appendSingleTransaction(anchor)
+            val updated = database.loadTransactions()
+            val cur = _uiState.value.profile.currencySymbol
+            _uiState.update {
+                it.copy(
+                    transactions = updated,
+                    statusToast = "${accountType.displayLabel()} anchored to ${ExecutiveAnalyticsEngine.formatMoney(cur, targetBalance)}."
+                )
+            }
+            recomputeSnapshot()
+
+            val scriptUrl = _uiState.value.profile.appsScriptUrl
+            if (scriptUrl.startsWith("https://")) {
+                syncClient.postCalibrateBalanceToAppsScript(
+                    rawUrl = scriptUrl,
+                    sheetName = tabName,
+                    dateDisplay = sheetDate,
+                    targetBalance = targetBalance,
+                    description = desc
                 )
             }
         }

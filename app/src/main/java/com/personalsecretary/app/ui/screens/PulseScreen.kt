@@ -250,7 +250,11 @@ fun PulseScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "LIQUID CASH · ${snapshot.currentMonthKey.ifBlank { "ACTIVE" }}",
+                            text = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) {
+                                "CUMULATIVE LIQUID · ${snapshot.currentMonthKey.ifBlank { "ACTIVE" }}"
+                            } else {
+                                "LIQUID CASH · ${snapshot.currentMonthKey.ifBlank { "ACTIVE" }}"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedOnInk
                         )
@@ -279,12 +283,42 @@ fun PulseScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance),
+                            text = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cumulativeLiquidBalance),
                             style = MaterialTheme.typography.displayLarge,
                             color = PaperOnInk,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0 || snapshot.clientPayableEscrowTotal > 0.0) {
+                            val parts = buildList {
+                                add("Nabil ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.debitBalance)}")
+                                if (snapshot.siddharthaBalance != 0.0) {
+                                    add("SBL ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.siddharthaBalance)}")
+                                }
+                                if (snapshot.myraNabilBalance != 0.0) {
+                                    add("Myra ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.myraNabilBalance)}")
+                                }
+                                if (snapshot.cashWalletBalance > 0.0) {
+                                    add("Cash ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.cashWalletBalance)}")
+                                }
+                            }
+                            Text(
+                                text = parts.joinToString(" · "),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFB5C7FF),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (snapshot.clientPayableEscrowTotal > 0.0 || snapshot.unpaidShopCreditTotal > 0.0) {
+                                Text(
+                                    text = "True Spendable ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.trueSpendableCash)} (after escrow & khata)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFF3BA60),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                         Text(
                             text = if (snapshot.dailyBudgetAllowance > 0.0) {
                                 if (snapshot.todaySpend <= snapshot.dailyBudgetAllowance) {
@@ -581,8 +615,47 @@ fun PulseScreen(
             }
         }
 
-        // 4A. Cash Wallet, Shop Khata, Wife Cash & Other Banks Ribbon (visible when active)
+        // 4A. Multi-Bank, IPO Hold, Client Escrow, Cash Wallet & Shop Khata Ribbon
         val pocketTiles = buildList<Triple<String, String, Pair<Color, Color>>> {
+            if (snapshot.siddharthaBalance != 0.0) {
+                add(
+                    Triple(
+                        "SIDDHARTHA BANK",
+                        ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.siddharthaBalance),
+                        CobaltSoft to CobaltInk
+                    )
+                )
+            }
+            if (snapshot.myraNabilBalance != 0.0) {
+                add(
+                    Triple(
+                        "MYRA (NABIL)",
+                        ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.myraNabilBalance),
+                        IrisSoft to IrisAccent
+                    )
+                )
+            }
+            if (snapshot.ipoActiveHoldTotal > 0.0) {
+                add(
+                    Triple(
+                        "IPO HOLD (${snapshot.activeIpoHolds.size})",
+                        ExecutiveAnalyticsEngine.formatWholeMoney(cur, snapshot.ipoActiveHoldTotal),
+                        OchreSoft to OchreWarning
+                    )
+                )
+            }
+            if (snapshot.clientPayableEscrowTotal > 0.0 || snapshot.clientNetMarginTotal != 0.0) {
+                add(
+                    Triple(
+                        if (snapshot.clientPayableEscrowTotal > 0.0) "PARTY ESCROW DUE" else "CLIENT MARGIN",
+                        ExecutiveAnalyticsEngine.formatWholeMoney(
+                            cur,
+                            if (snapshot.clientPayableEscrowTotal > 0.0) snapshot.clientPayableEscrowTotal else snapshot.clientNetMarginTotal
+                        ),
+                        if (snapshot.clientPayableEscrowTotal > 0.0) (TerracottaSoft to TerracottaAlert) else (OliveSoft to OlivePositive)
+                    )
+                )
+            }
             if (snapshot.cashWalletBalance != 0.0 || snapshot.cashWalletMonthSpend > 0.0) {
                 add(
                     Triple(

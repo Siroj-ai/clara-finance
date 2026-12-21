@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 enum class AccountType {
     DEBIT,
     CREDIT,
+    SIDDHARTHA,
+    MYRA_NABIL,
     OTHER_BANK,
     WIFE_CASH,
     CASH_WALLET,
@@ -15,10 +17,67 @@ enum class AccountType {
 fun AccountType.displayLabel(fundingSource: String = ""): String = when (this) {
     AccountType.DEBIT -> "Debit Card"
     AccountType.CREDIT -> "Credit Card"
+    AccountType.SIDDHARTHA -> "Siddhartha Bank"
+    AccountType.MYRA_NABIL -> "Myra (Nabil)"
     AccountType.OTHER_BANK -> fundingSource.trim().ifBlank { "Other Bank" }
     AccountType.WIFE_CASH -> fundingSource.trim().ifBlank { "Cash (Wife)" }
     AccountType.CASH_WALLET -> fundingSource.trim().ifBlank { "Cash Wallet" }
     AccountType.SHOP_CREDIT -> fundingSource.trim().ifBlank { "Shop Credit" }
+}
+
+fun AccountType.sheetTabNameOrNull(): String? = when (this) {
+    AccountType.DEBIT -> "Debit Card"
+    AccountType.CREDIT -> "Credit Card"
+    AccountType.SIDDHARTHA -> "Siddhartha Bank"
+    AccountType.MYRA_NABIL -> "Myra (Nabil)"
+    else -> null
+}
+
+@Serializable
+data class IpoHoldRecord(
+    val id: String,
+    val companyName: String,
+    val appliedDateIso: String,
+    val holdAmount: Double,
+    val feeAmount: Double = 5.0,
+    val accountType: AccountType = AccountType.DEBIT,
+    val sourceTxFingerprint: String = "",
+    val status: String = "ACTIVE", // ACTIVE, ALLOTTED, RELEASED
+    val resolvedDateIso: String = "",
+    val notes: String = ""
+) {
+    val isActive: Boolean get() = status.equals("ACTIVE", ignoreCase = true)
+    val isAllotted: Boolean get() = status.equals("ALLOTTED", ignoreCase = true)
+    val isReleased: Boolean get() = status.equals("RELEASED", ignoreCase = true)
+}
+
+@Serializable
+data class ClientDealRecord(
+    val id: String,
+    val clientName: String,
+    val partyName: String = "Namaste Travel Pvt Ltd",
+    val createdDateIso: String,
+    val clientReceived: Double = 0.0,
+    val expectedPartyPayable: Double = 0.0,
+    val expectedOfficeShare: Double = 0.0,
+    val actualPartyPaid: Double = 0.0,
+    val actualOfficePaid: Double = 0.0,
+    val status: String = "OPEN", // OPEN, SETTLED
+    val notes: String = ""
+) {
+    val isOpen: Boolean get() = status.equals("OPEN", ignoreCase = true)
+    val totalExpectedRemittance: Double get() = expectedPartyPayable + expectedOfficeShare
+    val totalActualRemittance: Double get() = actualPartyPaid + actualOfficePaid
+    val payableRemaining: Double
+        get() = if (!isOpen) 0.0 else (totalExpectedRemittance - totalActualRemittance).coerceAtLeast(0.0)
+    val projectedNetMargin: Double
+        get() = clientReceived - maxOf(totalExpectedRemittance, totalActualRemittance)
+    val realizedNetMargin: Double
+        get() = if (isOpen && totalActualRemittance <= 0.0) {
+            projectedNetMargin
+        } else {
+            clientReceived - totalActualRemittance
+        }
 }
 
 @Serializable
@@ -45,13 +104,18 @@ data class TransactionRecord(
     val balanceDiff: Double = 0.0,
     val splits: List<TransactionSplitItem> = emptyList(),
     val fundingSource: String = "",
-    val settledByTxId: String = ""
+    val settledByTxId: String = "",
+    val dealId: String = "",
+    val dealRole: String = ""
 ) {
     val hasSplits: Boolean
         get() = splits.isNotEmpty()
 
     val isUnpaidShopCredit: Boolean
         get() = accountType == AccountType.SHOP_CREDIT && debit > 0.0 && settledByTxId.isBlank()
+
+    val isClientPassThrough: Boolean
+        get() = dealId.isNotBlank() || dealRole.isNotBlank()
 
     fun fingerprintKey(): String =
         "${accountType.name}|$dateIso|${Math.round(debit * 100.0)}|${Math.round(credit * 100.0)}|${Math.round(balance * 100.0)}"
@@ -454,5 +518,17 @@ data class ExecutiveSnapshot(
     val cashWalletMonthSpend: Double = 0.0,
     val unpaidShopCreditTotal: Double = 0.0,
     val unpaidShopCreditByShop: Map<String, Double> = emptyMap(),
-    val shopCreditMonthSpend: Double = 0.0
+    val shopCreditMonthSpend: Double = 0.0,
+    val siddharthaBalance: Double = 0.0,
+    val myraNabilBalance: Double = 0.0,
+    val cumulativeLiquidBalance: Double = 0.0,
+    val trueSpendableCash: Double = 0.0,
+    val ipoActiveHoldTotal: Double = 0.0,
+    val ipoAllottedPortfolioTotal: Double = 0.0,
+    val activeIpoHolds: List<IpoHoldRecord> = emptyList(),
+    val allIpoHolds: List<IpoHoldRecord> = emptyList(),
+    val clientDeals: List<ClientDealRecord> = emptyList(),
+    val clientPayableEscrowTotal: Double = 0.0,
+    val clientNetMarginTotal: Double = 0.0,
+    val clientNetMarginMonth: Double = 0.0
 )

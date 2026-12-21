@@ -46,8 +46,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.personalsecretary.app.data.AccountType
+import com.personalsecretary.app.data.ClientDealRecord
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
+import com.personalsecretary.app.data.IpoHoldRecord
 import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.data.TransactionSplitItem
@@ -122,6 +124,9 @@ fun AddTransactionDialog(
     val isOtherBank = accountType == AccountType.OTHER_BANK
     val isCashWallet = accountType == AccountType.CASH_WALLET
     val isShopCredit = accountType == AccountType.SHOP_CREDIT
+    val isSyncedBank = accountType == AccountType.DEBIT ||
+        accountType == AccountType.SIDDHARTHA ||
+        accountType == AccountType.MYRA_NABIL
     val effectiveIsDebit = if (isWifeCash || isShopCredit) true else isDebit
     val parsedTotal = amountText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
     val allocated = splits.sumOf { it.amount }
@@ -153,15 +158,19 @@ fun AddTransactionDialog(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     val row1 = listOf(
-                        Triple(AccountType.DEBIT, "Debit", InkPrimary),
+                        Triple(AccountType.DEBIT, "Nabil", InkPrimary),
+                        Triple(AccountType.SIDDHARTHA, "Siddhartha", CobaltPrimary),
+                        Triple(AccountType.MYRA_NABIL, "Myra Nabil", IrisAccent)
+                    )
+                    val row2 = listOf(
                         Triple(AccountType.CASH_WALLET, "Cash Wallet", OlivePositive),
                         Triple(AccountType.SHOP_CREDIT, "Shop Credit", OchreWarning)
                     )
-                    val row2 = listOf(
+                    val row3 = listOf(
                         Triple(AccountType.OTHER_BANK, "Other Bank", CobaltPrimary),
                         Triple(AccountType.WIFE_CASH, "Wife Cash", IrisAccent)
                     )
-                    listOf(row1, row2).forEach { sourceRow ->
+                    listOf(row1, row2, row3).forEach { sourceRow ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -476,10 +485,10 @@ fun AddTransactionDialog(
                         }
                     )
                 }
-                if (hasAppsScript && accountType == AccountType.DEBIT) {
+                if (hasAppsScript && isSyncedBank) {
                     AtelierFilterChip(
                         selected = pushRemote,
-                        label = if (pushRemote) "Sync to Day Book Sheet: ON" else "Save locally only",
+                        label = if (pushRemote) "Sync to ${accountType.displayLabel()} Sheet: ON" else "Save locally only",
                         selectedContainerColor = OlivePositive,
                         selectedLabelColor = PaperSurface,
                         onClick = { pushRemote = !pushRemote }
@@ -513,7 +522,7 @@ fun AddTransactionDialog(
                             amt,
                             effectiveIsDebit,
                             category.trim().ifBlank { dominantCat ?: "Other" },
-                            if (accountType == AccountType.DEBIT) pushRemote else false,
+                            if (isSyncedBank) pushRemote else false,
                             effectiveSplits,
                             accountType,
                             when (accountType) {
@@ -541,8 +550,14 @@ fun ClarifyTransactionDialog(
     hasAppsScript: Boolean,
     availableCategories: List<String>,
     unpaidShopCreditByShop: Map<String, Double> = emptyMap(),
+    activeIpoHolds: List<IpoHoldRecord> = emptyList(),
+    clientDeals: List<ClientDealRecord> = emptyList(),
     onMoveAtmToCashWallet: (() -> Unit)? = null,
     onSettleShopCredit: ((shopName: String?) -> Unit)? = null,
+    onTrackIpoHold: ((company: String, holdAmount: Double) -> Unit)? = null,
+    onResolveIpoHold: ((holdId: String, allotted: Boolean) -> Unit)? = null,
+    onCreateClientDeal: ((clientName: String, partyName: String, expectedPartyPayable: Double, expectedOfficeShare: Double) -> Unit)? = null,
+    onLinkToClientDeal: ((dealId: String, role: String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (description: String, category: String, splits: List<TransactionSplitItem>) -> Unit
 ) {
@@ -550,6 +565,18 @@ fun ClarifyTransactionDialog(
     var category by remember(tx.id) { mutableStateOf(tx.category) }
     var splitMode by remember(tx.id) { mutableStateOf(tx.hasSplits) }
     var splits by remember(tx.id) { mutableStateOf(tx.splits) }
+    val isSyncedBank = tx.accountType == AccountType.DEBIT ||
+        tx.accountType == AccountType.SIDDHARTHA ||
+        tx.accountType == AccountType.MYRA_NABIL
+    var showClientDealForm by remember(tx.id) { mutableStateOf(false) }
+    var dealClientName by remember(tx.id) { mutableStateOf(tx.normalizedDescription.ifBlank { tx.description }) }
+    var dealPartyName by remember(tx.id) { mutableStateOf("Namaste Travel Pvt Ltd") }
+    var dealPartyPayableText by remember(tx.id) { mutableStateOf("") }
+    var dealOfficeShareText by remember(tx.id) { mutableStateOf("") }
+    var ipoHoldAmtText by remember(tx.id) {
+        val inferredHold = if (tx.balanceDiff <= -500.0) (-tx.balanceDiff).toInt().toString() else "1000"
+        mutableStateOf(inferredHold)
+    }
     val categories = remember(availableCategories) {
         availableCategories.ifEmpty { DayBookParserAndHygiene.SHEET_CATEGORIES }
     }
@@ -588,8 +615,8 @@ fun ClarifyTransactionDialog(
                     color = if (isDebit) TerracottaAlert else OlivePositive
                 )
 
-                // 1-Tap ATM Withdrawal -> Cash Wallet action on Debit Card outflows
-                if (tx.accountType == AccountType.DEBIT && isDebit && onMoveAtmToCashWallet != null) {
+                // 1-Tap ATM Withdrawal -> Cash Wallet action on synced bank outflows
+                if (isSyncedBank && isDebit && onMoveAtmToCashWallet != null) {
                     val alreadyMoved = tx.settledByTxId == DayBookParserAndHygiene.FLAG_MOVED_TO_CASH_WALLET
                     val isAtm = DayBookParserAndHygiene.isAtmWithdrawal(tx)
                     if (alreadyMoved) {
@@ -645,8 +672,8 @@ fun ClarifyTransactionDialog(
                     }
                 }
 
-                // 1-Tap Shop Credit (Khata) settlement on Debit Card outflows
-                if (tx.accountType == AccountType.DEBIT && isDebit && onSettleShopCredit != null && unpaidShopCreditByShop.isNotEmpty() && tx.settledByTxId != DayBookParserAndHygiene.FLAG_SETTLED_SHOP_CREDIT) {
+                // 1-Tap Shop Credit (Khata) settlement on synced bank outflows
+                if (isSyncedBank && isDebit && onSettleShopCredit != null && unpaidShopCreditByShop.isNotEmpty() && tx.settledByTxId != DayBookParserAndHygiene.FLAG_SETTLED_SHOP_CREDIT) {
                     val totalOpen = DayBookParserAndHygiene.round2(unpaidShopCreditByShop.values.sum())
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -692,6 +719,250 @@ fun ClarifyTransactionDialog(
                                         selectedLabelColor = PaperOnInk,
                                         onClick = { onSettleShopCredit(null) }
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1-Tap IPO / C-ASBA Hold Card on C-ASBA fee rows
+                if (isSyncedBank && DayBookParserAndHygiene.isIpoCasbaFee(tx)) {
+                    val matchingHold = activeIpoHolds.firstOrNull {
+                        it.sourceTxFingerprint == tx.fingerprintKey() ||
+                            (it.appliedDateIso == tx.dateIso && it.accountType == tx.accountType)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CobaltSoft,
+                        border = BorderStroke(1.dp, CobaltPrimary.copy(alpha = 0.30f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "IPO / C-ASBA HOLD TRACKER",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CobaltInk,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (matchingHold != null && onResolveIpoHold != null) {
+                                Text(
+                                    text = "${matchingHold.companyName} · ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, matchingHold.holdAmount)} blocked (kept in Net Worth, zero spend).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkPrimary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = { onResolveIpoHold(matchingHold.id, true) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = OlivePositive, contentColor = PaperSurface),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("Allotted", maxLines = 1) }
+                                    OutlinedButton(
+                                        onClick = { onResolveIpoHold(matchingHold.id, false) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("Not Allotted", maxLines = 1, color = InkPrimary) }
+                                }
+                            } else if (onTrackIpoHold != null) {
+                                Text(
+                                    text = "Track blocked IPO amount so it stays in Net Worth without flagging a balance gap or inflating spending.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkPrimary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = ipoHoldAmtText,
+                                        onValueChange = { ipoHoldAmtText = it },
+                                        label = { Text("Blocked ($currency)") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        colors = tfColors,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val amt = ipoHoldAmtText.trim().replace(",", "").toDoubleOrNull() ?: 1000.0
+                                            if (amt > 0.0) {
+                                                onTrackIpoHold(DayBookParserAndHygiene.extractIpoCompanyName(tx), amt)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(9.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary, contentColor = PaperSurface)
+                                    ) { Text("Track Hold", maxLines = 1) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1-Tap Client Deal (Namaste Travel Pass-Through & Margin) Card
+                if (isSyncedBank) {
+                    if (tx.isClientPassThrough) {
+                        val linked = clientDeals.firstOrNull { it.id == tx.dealId }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = IrisSoft,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Linked to Client Deal${linked?.let { " '${it.clientName}'" }.orEmpty()} (${tx.dealRole.ifBlank { "Pass-Through" }}) — excluded from personal spend/salary.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = IrisAccent,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    } else if (!isDebit && tx.credit > 0.0 && onCreateClientDeal != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = IrisSoft,
+                            border = BorderStroke(1.dp, IrisAccent.copy(alpha = 0.28f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "CLIENT PASS-THROUGH DEAL?",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = IrisAccent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    TextButton(
+                                        onClick = { showClientDealForm = !showClientDealForm },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(if (showClientDealForm) "Hide" else "Tag Deal", color = IrisAccent)
+                                    }
+                                }
+                                if (!showClientDealForm) {
+                                    Text(
+                                        text = "If a client paid you to remit to Namaste Travel Pvt Ltd, tag it so only your net profit counts as Side Income.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = InkPrimary
+                                    )
+                                } else {
+                                    val partyAmt = dealPartyPayableText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
+                                    val officeAmt = dealOfficeShareText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
+                                    val estMargin = DayBookParserAndHygiene.round2(tx.credit - partyAmt - officeAmt)
+                                    OutlinedTextField(
+                                        value = dealClientName,
+                                        onValueChange = { dealClientName = it },
+                                        label = { Text("Client / Booking Name") },
+                                        singleLine = true,
+                                        colors = tfColors,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = dealPartyName,
+                                        onValueChange = { dealPartyName = it },
+                                        label = { Text("Party (e.g. Namaste Travel Pvt Ltd)") },
+                                        singleLine = true,
+                                        colors = tfColors,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = dealPartyPayableText,
+                                            onValueChange = { dealPartyPayableText = it },
+                                            label = { Text("Party Cost") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            colors = tfColors,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = dealOfficeShareText,
+                                            onValueChange = { dealOfficeShareText = it },
+                                            label = { Text("Office Share") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            colors = tfColors,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Text(
+                                        text = "Escrow Payable: ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, partyAmt + officeAmt)} · Your Net Margin: ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, estMargin)}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (estMargin >= 0.0) OlivePositive else TerracottaAlert,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Button(
+                                        onClick = {
+                                            onCreateClientDeal(
+                                                dealClientName.trim().ifBlank { "Client Deal" },
+                                                dealPartyName.trim().ifBlank { "Namaste Travel Pvt Ltd" },
+                                                partyAmt,
+                                                officeAmt
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(9.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = IrisAccent, contentColor = PaperSurface),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("Save Client Deal & Reserve Escrow", maxLines = 1) }
+                                }
+                            }
+                        }
+                    } else if (isDebit && onLinkToClientDeal != null && clientDeals.any { it.isOpen }) {
+                        val openDeals = clientDeals.filter { it.isOpen }
+                        val looksLikeNamaste = DayBookParserAndHygiene.isNamasteOrPartyPayment(tx)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = IrisSoft,
+                            border = BorderStroke(1.dp, IrisAccent.copy(alpha = if (looksLikeNamaste) 0.45f else 0.25f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (looksLikeNamaste) "NAMASTE TRAVEL / PARTY REMITTANCE" else "LINK TO OPEN CLIENT DEAL?",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = IrisAccent,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Link this bank debit as a pass-through remittance so it clears escrow without counting as personal spending.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkPrimary
+                                )
+                                openDeals.take(3).forEach { deal ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        AtelierFilterChip(
+                                            selected = true,
+                                            label = "Party: ${deal.clientName.take(16)}",
+                                            selectedContainerColor = IrisAccent,
+                                            selectedLabelColor = PaperSurface,
+                                            onClick = { onLinkToClientDeal(deal.id, "PARTY_PAYMENT") }
+                                        )
+                                        AtelierFilterChip(
+                                            selected = false,
+                                            label = "Office Share",
+                                            onClick = { onLinkToClientDeal(deal.id, "OFFICE_SHARE") }
+                                        )
+                                    }
                                 }
                             }
                         }

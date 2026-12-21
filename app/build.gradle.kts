@@ -18,7 +18,7 @@ fun parseSemverCode(version: String): Int {
 val resolvedVersionName: String = (
     providers.gradleProperty("RELEASE_VERSION_NAME").orNull
         ?: System.getenv("RELEASE_VERSION_NAME")
-        ?: "1.1.0"
+        ?: "1.2.0"
     ).trim().removePrefix("v").removePrefix("V")
 
 val resolvedVersionCode: Int = (
@@ -33,10 +33,10 @@ val signingProps = Properties().apply {
     }
 }
 
-val releaseStorePath = System.getenv("SIGNING_KEYSTORE_PATH") ?: signingProps.getProperty("storeFile")
-val releaseStorePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: signingProps.getProperty("storePassword")
-val releaseKeyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: signingProps.getProperty("keyAlias")
-val releaseKeyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: signingProps.getProperty("keyPassword")
+val releaseStorePath = (System.getenv("SIGNING_KEYSTORE_PATH") ?: signingProps.getProperty("storeFile"))?.trim()
+val releaseStorePassword = (System.getenv("SIGNING_STORE_PASSWORD") ?: signingProps.getProperty("storePassword"))?.trim()
+val releaseKeyAlias = (System.getenv("SIGNING_KEY_ALIAS") ?: signingProps.getProperty("keyAlias"))?.trim()
+val releaseKeyPassword = (System.getenv("SIGNING_KEY_PASSWORD") ?: signingProps.getProperty("keyPassword"))?.trim()
 val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
     !releaseStorePassword.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&

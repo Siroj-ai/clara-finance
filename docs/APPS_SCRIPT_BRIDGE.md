@@ -12,6 +12,8 @@ function doGet(e) {
   const sheets = [
     "Debit Card",
     "Credit Card",
+    "Siddhartha Bank",
+    "Myra (Nabil)",
     "Social Security Fund",
     "Earnings vs Salary",
     "Abbreviations",
@@ -49,6 +51,9 @@ function doPost(e) {
     if (payload.action === "update_transaction") {
       return jsonResponse(updateTransaction(payload));
     }
+    if (payload.action === "calibrate_balance") {
+      return jsonResponse(calibrateBalanceLocked(payload));
+    }
     if (payload.action !== "add_transaction") {
       return jsonResponse({ ok: false, error: "Unsupported action" });
     }
@@ -77,6 +82,19 @@ function parseSheetNumber(value) {
 function parseOptionalSheetNumber(value) {
   if (value == null || String(value).trim() === "") return 0;
   return parseSheetNumber(value);
+}
+
+function calibrateBalanceLocked(payload) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetName = payload.sheetName || "Siddhartha Bank";
+  const sh = ss.getSheetByName(sheetName);
+  if (!sh) return { ok: false, error: "Sheet not found" };
+  const targetBalance = parseSheetNumber(payload.balance);
+  if (targetBalance === null) return { ok: false, error: "Calibration balance must be a finite number" };
+  const dateStr = String(payload.date || "").trim() || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "M/d/yyyy");
+  const desc = String(payload.description || "").trim() || ("Balance Anchor (" + sheetName + " Verified)");
+  sh.appendRow([dateStr, desc, "", "", targetBalance, "Self Transfer"]);
+  return { ok: true, message: "Calibrated", balance: targetBalance };
 }
 
 function addTransactionLocked(payload) {

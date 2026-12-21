@@ -308,7 +308,22 @@ assert.equal("_ClientRequestIds" in exported.data, false, "Private request log i
 
 const badJson = JSON.parse(context.doPost({ postData: { contents: "{" } }).getContent());
 assert.equal(badJson.ok, false, "Malformed request JSON returns explicit failure");
+
+sheets.set("Siddhartha Bank", new MockSheet("Siddhartha Bank", [
+  ["Date", "Description", "Debit", "Credit", "Balance", "Category"],
+]));
+const calibrated = post({
+  action: "calibrate_balance",
+  sheetName: "Siddhartha Bank",
+  date: "12/21/2026",
+  balance: 7661.71,
+});
+assert.equal(calibrated.ok, true, "Calibrate balance succeeds on Siddhartha Bank");
+assert.equal(calibrated.balance, 7661.71);
+const exportedAfterCal = JSON.parse(context.doGet({}).getContent());
+assert.equal("Siddhartha Bank" in exportedAfterCal.data, true, "Siddhartha Bank tab exported by doGet");
+
 assert.equal(lockAcquisitions, lockReleases, "Every acquired lock is released");
 assert.equal(lockHeld, false);
 
-console.log("Apps Script bridge Node tests passed: formatted and optional numbers, duplicate/idempotency, private log, and lock lifecycle.");
+console.log("Apps Script bridge Node tests passed: formatted and optional numbers, duplicate/idempotency, calibrate_balance, private log, and lock lifecycle.");

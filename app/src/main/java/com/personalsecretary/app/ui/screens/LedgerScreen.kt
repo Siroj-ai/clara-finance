@@ -62,11 +62,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.personalsecretary.app.data.AccountType
+import com.personalsecretary.app.data.ClientDealRecord
 import com.personalsecretary.app.data.DailySpendStatus
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.GeminiForecastReport
+import com.personalsecretary.app.data.IpoHoldRecord
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SsfLoanPayoffPlan
 import com.personalsecretary.app.data.SsfSummary
@@ -140,6 +142,12 @@ fun LedgerScreen(
     onUpdateTransaction: (txId: String, description: String, category: String, splits: List<TransactionSplitItem>) -> Unit,
     onMoveAtmToCashWallet: (txId: String) -> Unit = {},
     onSettleShopCredit: (bankTxId: String, shopName: String?) -> Unit = { _, _ -> },
+    onTrackIpoHold: (tx: TransactionRecord, company: String, holdAmount: Double) -> Unit = { _, _, _ -> },
+    onResolveIpoHold: (holdId: String, allotted: Boolean) -> Unit = { _, _ -> },
+    onCreateClientDeal: (txId: String, clientName: String, partyName: String, expectedPartyPayable: Double, expectedOfficeShare: Double) -> Unit = { _, _, _, _, _ -> },
+    onLinkTxToClientDeal: (txId: String, dealId: String, role: String) -> Unit = { _, _, _ -> },
+    onSettleClientDeal: (dealId: String) -> Unit = {},
+    onCalibrateBankBalance: (accountType: AccountType, targetBalance: Double) -> Unit = { _, _ -> },
     onUpdateSsfPlan: (targetMonths: Int, lumpSum: Double, loanRatePct: Double, savingsRatePct: Double) -> Unit,
     onAskClaraAboutDailyExpenses: () -> Unit,
     onAskClaraAboutForecast: () -> Unit = {},
@@ -156,6 +164,7 @@ fun LedgerScreen(
     var showAllTimeCategories by remember { mutableStateOf(false) }
     var showBalanceGapsExpanded by rememberSaveable { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<TransactionRecord?>(null) }
+    var calibratingAccount by remember { mutableStateOf<AccountType?>(null) }
 
     LaunchedEffect(requestedSection) {
         if (requestedSection != null) {
@@ -201,8 +210,12 @@ fun LedgerScreen(
                         tx.category.equals("Other", ignoreCase = true)
                     "DEBIT" -> tx.debit > 0.0
                     "CREDIT" -> tx.credit > 0.0
+                    "NABIL" -> tx.accountType == AccountType.DEBIT
+                    "SBL" -> tx.accountType == AccountType.SIDDHARTHA
+                    "MYRA" -> tx.accountType == AccountType.MYRA_NABIL
                     "CASH" -> tx.accountType == AccountType.CASH_WALLET
                     "KHATA" -> tx.accountType == AccountType.SHOP_CREDIT
+                    "DEALS" -> tx.isClientPassThrough || DayBookParserAndHygiene.isNamasteOrPartyPayment(tx)
                     "POCKET" -> tx.accountType == AccountType.WIFE_CASH || tx.accountType == AccountType.OTHER_BANK
                     "ANOMALY" -> tx.isBalanceAnomaly
                     else -> true
@@ -348,13 +361,18 @@ fun LedgerScreen(
                         .height(IntrinsicSize.Max)
                 ) {
                     BalanceMatrixCell(
-                        kicker = "DEBIT LIQUID",
-                        value = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance),
-                        sub = "${snapshot.hygieneReport.uniqueDebitRows} clean rows",
+                        kicker = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) "CUMULATIVE LIQUID" else "DEBIT LIQUID",
+                        value = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cumulativeLiquidBalance),
+                        sub = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) {
+                            "Nabil ${compactAmountLabel(snapshot.debitBalance)} · SBL ${compactAmountLabel(snapshot.siddharthaBalance)} · Myra ${compactAmountLabel(snapshot.myraNabilBalance)}"
+                        } else {
+                            "${snapshot.hygieneReport.uniqueDebitRows} clean rows"
+                        },
                         valueColor = OlivePositive,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            .clickable { calibratingAccount = AccountType.SIDDHARTHA }
                     )
                     Box(
                         modifier = Modifier
@@ -396,8 +414,12 @@ fun LedgerScreen(
                     )
                     BalanceMatrixCell(
                         kicker = "SIDE EARNINGS",
-                        value = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.earningsTotal),
-                        sub = snapshot.earningsMonthLabel.ifBlank { "Earnings vs Salary" },
+                        value = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.earningsTotal + snapshot.clientNetMarginTotal),
+                        sub = if (snapshot.clientNetMarginTotal != 0.0) {
+                            "Sheet + ${compactAmountLabel(snapshot.clientNetMarginTotal)} deal margin"
+                        } else {
+                            snapshot.earningsMonthLabel.ifBlank { "Earnings vs Salary" }
+                        },
                         valueColor = InkPrimary,
                         modifier = Modifier
                             .weight(1f)
@@ -525,6 +547,18 @@ fun LedgerScreen(
 
         when (activeSection) {
             LedgerSection.OVERVIEW -> {
+                if (snapshot.activeIpoHolds.isNotEmpty() || snapshot.clientDeals.isNotEmpty()) {
+                    item {
+                        IpoAndClientDealsCard(
+                            activeIpoHolds = snapshot.activeIpoHolds,
+                            allottedTotal = snapshot.ipoAllottedPortfolioTotal,
+                            clientDeals = snapshot.clientDeals,
+                            currency = cur,
+                            onResolveIpoHold = onResolveIpoHold,
+                            onSettleClientDeal = onSettleClientDeal
+                        )
+                    }
+                }
                 // Daily Velocity & Coach
                 if (snapshot.dailyExpenses14d.isNotEmpty()) {
                     item {
@@ -680,10 +714,14 @@ fun LedgerScreen(
                         ) {
                             listOf(
                                 "ALL" to "All",
-                                "DEBIT" to "Debits",
-                                "CREDIT" to "Credits",
+                                "NABIL" to "Nabil",
+                                "SBL" to "Siddhartha",
+                                "MYRA" to "Myra",
                                 "CASH" to "Cash Wallet",
                                 "KHATA" to "Shop Khata",
+                                "DEALS" to "Client Deals",
+                                "DEBIT" to "Debits",
+                                "CREDIT" to "Credits",
                                 "POCKET" to "Wife / Other",
                                 "UNCAT" to "Uncat.",
                                 "ANOMALY" to "Gaps"
@@ -821,6 +859,8 @@ fun LedgerScreen(
             hasAppsScript = profile.appsScriptUrl.startsWith("https://"),
             availableCategories = sheetCategories,
             unpaidShopCreditByShop = snapshot.unpaidShopCreditByShop,
+            activeIpoHolds = snapshot.activeIpoHolds,
+            clientDeals = snapshot.clientDeals,
             onMoveAtmToCashWallet = {
                 editingTx = null
                 onMoveAtmToCashWallet(target.id)
@@ -829,6 +869,22 @@ fun LedgerScreen(
                 editingTx = null
                 onSettleShopCredit(target.id, shopName)
             },
+            onTrackIpoHold = { company, holdAmt ->
+                editingTx = null
+                onTrackIpoHold(target, company, holdAmt)
+            },
+            onResolveIpoHold = { holdId, allotted ->
+                editingTx = null
+                onResolveIpoHold(holdId, allotted)
+            },
+            onCreateClientDeal = { clientName, partyName, partyPayable, officeShare ->
+                editingTx = null
+                onCreateClientDeal(target.id, clientName, partyName, partyPayable, officeShare)
+            },
+            onLinkToClientDeal = { dealId, role ->
+                editingTx = null
+                onLinkTxToClientDeal(target.id, dealId, role)
+            },
             onDismiss = { editingTx = null },
             onSave = { newDesc, newCat, splits ->
                 editingTx = null
@@ -836,6 +892,222 @@ fun LedgerScreen(
             }
         )
     }
+
+    calibratingAccount?.let { targetAcct ->
+        CalibrateBankBalanceDialog(
+            accountLabel = targetAcct.displayLabel(),
+            currentBalance = when (targetAcct) {
+                AccountType.SIDDHARTHA -> snapshot.siddharthaBalance
+                AccountType.MYRA_NABIL -> snapshot.myraNabilBalance
+                else -> snapshot.debitBalance
+            },
+            currency = cur,
+            onDismiss = { calibratingAccount = null },
+            onConfirm = { newBal ->
+                calibratingAccount = null
+                onCalibrateBankBalance(targetAcct, newBal)
+            }
+        )
+    }
+}
+
+@Composable
+private fun IpoAndClientDealsCard(
+    activeIpoHolds: List<IpoHoldRecord>,
+    allottedTotal: Double,
+    clientDeals: List<ClientDealRecord>,
+    currency: String,
+    onResolveIpoHold: (holdId: String, allotted: Boolean) -> Unit,
+    onSettleClientDeal: (dealId: String) -> Unit
+) {
+    AtelierSheet(containerColor = PaperSurface, contentPadding = PaddingValues(14.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (activeIpoHolds.isNotEmpty()) {
+                Text(
+                    text = "ACTIVE IPO / C-ASBA HOLDS (${activeIpoHolds.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CobaltInk,
+                    fontWeight = FontWeight.Bold
+                )
+                activeIpoHolds.forEach { hold ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CobaltSoft,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = hold.companyName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = InkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${hold.appliedDateIso} · ${hold.accountType.displayLabel()} · Held in Net Worth",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = InkSecondary
+                                    )
+                                }
+                                Text(
+                                    text = ExecutiveAnalyticsEngine.formatWholeMoney(currency, hold.holdAmount),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CobaltInk,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { onResolveIpoHold(hold.id, true) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = OlivePositive, contentColor = PaperSurface),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Allotted", maxLines = 1) }
+                                Button(
+                                    onClick = { onResolveIpoHold(hold.id, false) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = StoneSurface, contentColor = InkPrimary),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Not Allotted", maxLines = 1) }
+                            }
+                        }
+                    }
+                }
+                if (allottedTotal > 0.0) {
+                    Text(
+                        text = "Allotted IPO Shares Portfolio: ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, allottedTotal)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = OlivePositive,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            if (activeIpoHolds.isNotEmpty() && clientDeals.isNotEmpty()) {
+                AtelierHairline()
+            }
+
+            if (clientDeals.isNotEmpty()) {
+                Text(
+                    text = "CLIENT DEALS (NAMASTE TRAVEL PASS-THROUGH)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = IrisAccent,
+                    fontWeight = FontWeight.Bold
+                )
+                clientDeals.take(5).forEach { deal ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (deal.isOpen) IrisSoft else StoneSurface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = deal.clientName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = InkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "Margin ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, deal.realizedNetMargin)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (deal.realizedNetMargin >= 0.0) OlivePositive else TerracottaAlert,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Text(
+                                text = "In ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, deal.clientReceived)} · Paid ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, deal.totalActualRemittance)} · Escrow Due ${ExecutiveAnalyticsEngine.formatWholeMoney(currency, deal.payableRemaining)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkSecondary
+                            )
+                            if (deal.isOpen) {
+                                TextButton(
+                                    onClick = { onSettleClientDeal(deal.id) },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Mark Deal Settled", color = IrisAccent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalibrateBankBalanceDialog(
+    accountLabel: String,
+    currentBalance: Double,
+    currency: String,
+    onDismiss: () -> Unit,
+    onConfirm: (Double) -> Unit
+) {
+    var balText by remember(currentBalance) {
+        mutableStateOf(if (currentBalance != 0.0) String.format(Locale.US, "%.2f", currentBalance) else "")
+    }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PaperSurface,
+        shape = RoundedCornerShape(18.dp),
+        title = { Text("Calibrate $accountLabel", style = MaterialTheme.typography.titleLarge, color = InkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Enter your exact current balance from $accountLabel mobile banking. Clara writes a clean Balance Anchor row to Google Sheets so future email alerts track to the paisa.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkSecondary
+                )
+                OutlinedTextField(
+                    value = balText,
+                    onValueChange = { balText = it },
+                    label = { Text("Exact Current Balance ($currency)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = atelierTextFieldColors(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val parsed = balText.trim().replace(",", "").toDoubleOrNull()
+                    if (parsed != null && parsed.isFinite()) onConfirm(parsed)
+                },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary, contentColor = PaperSurface)
+            ) { Text("Anchor Balance") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = InkSecondary) }
+        }
+    )
 }
 
 @Composable
@@ -917,6 +1189,9 @@ private fun EditorialTransactionRow(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 val sourceBadge: Pair<String, Pair<Color, Color>>? = when {
+                    tx.isClientPassThrough -> "Client Deal" to (IrisSoft to IrisAccent)
+                    tx.accountType == AccountType.SIDDHARTHA -> "Siddhartha" to (CobaltSoft to CobaltInk)
+                    tx.accountType == AccountType.MYRA_NABIL -> "Myra · Nabil" to (IrisSoft to IrisAccent)
                     tx.accountType == AccountType.WIFE_CASH -> "Cash · Wife" to (IrisSoft to IrisAccent)
                     tx.accountType == AccountType.CASH_WALLET -> "Cash Wallet" to (OliveSoft to OlivePositive)
                     tx.accountType == AccountType.SHOP_CREDIT && tx.isUnpaidShopCredit ->
@@ -924,6 +1199,7 @@ private fun EditorialTransactionRow(
                     tx.accountType == AccountType.SHOP_CREDIT ->
                         "Khata · Settled" to (OliveSoft to OlivePositive)
                     tx.accountType == AccountType.OTHER_BANK -> tx.accountType.displayLabel(tx.fundingSource) to (CobaltSoft to CobaltInk)
+                    DayBookParserAndHygiene.isIpoCasbaFee(tx) -> "IPO C-ASBA" to (CobaltSoft to CobaltInk)
                     DayBookParserAndHygiene.isSelfTransfer(tx) -> "Self Transfer" to (StoneSurface to InkMuted)
                     else -> null
                 }
@@ -990,6 +1266,7 @@ private fun EditorialTransactionRow(
                     tx.accountType == AccountType.WIFE_CASH -> "Off-bank cash"
                     tx.accountType == AccountType.SHOP_CREDIT && tx.isUnpaidShopCredit -> "Unpaid khata"
                     tx.accountType == AccountType.SHOP_CREDIT -> "Settled"
+                    tx.accountType == AccountType.SIDDHARTHA && tx.balance == 0.0 -> "Pre-anchor alert"
                     else -> "Bal ${ExecutiveAnalyticsEngine.formatMoney(currency, tx.balance)}"
                 },
                 style = MaterialTheme.typography.labelSmall,

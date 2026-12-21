@@ -55,13 +55,21 @@ object CashFlowForecastEngine {
         transactions: List<TransactionRecord>,
         ssf: SsfSummary,
         profile: SecretaryProfile,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        clientPayableEscrowTotal: Double = 0.0,
+        ipoActiveHoldTotal: Double = 0.0
     ): CashFlowForecast? {
         val validDebitTxns = transactions
             .filter { it.accountType == AccountType.DEBIT && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
             .sortedBy { it.dateIso }
         if (validDebitTxns.isEmpty()) return null
 
+        val validSiddharthaTxns = transactions
+            .filter { it.accountType == AccountType.SIDDHARTHA && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
+            .sortedBy { it.dateIso }
+        val validMyraTxns = transactions
+            .filter { it.accountType == AccountType.MYRA_NABIL && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
+            .sortedBy { it.dateIso }
         val validOtherBankTxns = transactions
             .filter { it.accountType == AccountType.OTHER_BANK && it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
             .sortedBy { it.dateIso }
@@ -81,10 +89,17 @@ object CashFlowForecastEngine {
         val cashWalletBalance = DayBookParserAndHygiene.round2(
             validCashWalletTxns.sumOf { it.credit - it.debit }
         )
+        val siddharthaBalance = validSiddharthaTxns.lastOrNull { it.balance != 0.0 }?.balance
+            ?: validSiddharthaTxns.lastOrNull()?.balance
+            ?: 0.0
+        val myraBalance = validMyraTxns.lastOrNull()?.balance ?: 0.0
 
-        // Spending pool excludes Self Transfers (including ATM->CashWallet & Khata-settled bank rows)
-        // and non-living inter-bank transfers so cash-flow runway reflects true lifestyle burn.
-        val consumptionBankTxns = (validDebitTxns + validOtherBankTxns + validCashWalletTxns + validShopCreditTxns)
+        // Spending pool excludes Self Transfers (including cross-bank Nabil<->Siddhartha transfers,
+        // ATM->CashWallet, Khata-settled rows, and Namaste Travel Client Pass-Throughs).
+        val consumptionBankTxns = (
+            validDebitTxns + validSiddharthaTxns + validMyraTxns +
+                validOtherBankTxns + validCashWalletTxns + validShopCreditTxns
+            )
             .filterNot { DayBookParserAndHygiene.isNonConsumptionTransfer(it) }
             .sortedBy { it.dateIso }
         val allConsumptionSpendTxns = (consumptionBankTxns + validWifeCashTxns).sortedBy { it.dateIso }
@@ -92,7 +107,9 @@ object CashFlowForecastEngine {
         val creditCardBalance = transactions
             .lastOrNull { it.accountType == AccountType.CREDIT }
             ?.balance ?: 0.0
-        val currentDebitBalance = validDebitTxns.last().balance
+        val currentDebitBalance = DayBookParserAndHygiene.round2(
+            validDebitTxns.last().balance + siddharthaBalance + myraBalance
+        )
         val currentYm = YearMonth.from(today)
         val currentMonthKey = currentYm.toString()
         val daysInMonth = currentYm.lengthOfMonth()
@@ -224,14 +241,15 @@ object CashFlowForecastEngine {
         val expectedRemainingSpend = DayBookParserAndHygiene.round2(
             (projectedTotalSpend - spentToDate).coerceAtLeast(0.0)
         )
+        val reservedPayables = DayBookParserAndHygiene.round2(unpaidShopCreditTotal + clientPayableEscrowTotal)
         val projectedClosingBalance = DayBookParserAndHygiene.round2(
-            currentDebitBalance + earnings.expectedRemainingIncomeThisMonth - expectedRemainingSpend - unpaidShopCreditTotal
+            currentDebitBalance + earnings.expectedRemainingIncomeThisMonth - expectedRemainingSpend - reservedPayables
         )
         val projectedBalanceLow = DayBookParserAndHygiene.round2(
-            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 0.85) - (projectedSpendHigh - spentToDate).coerceAtLeast(0.0) - unpaidShopCreditTotal
+            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 0.85) - (projectedSpendHigh - spentToDate).coerceAtLeast(0.0) - reservedPayables
         )
         val projectedBalanceHigh = DayBookParserAndHygiene.round2(
-            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 1.10) - (projectedSpendLow - spentToDate).coerceAtLeast(0.0) - unpaidShopCreditTotal
+            currentDebitBalance + (earnings.expectedRemainingIncomeThisMonth * 1.10) - (projectedSpendLow - spentToDate).coerceAtLeast(0.0) - reservedPayables
         )
 
         val budget = profile.monthlySpendBudget.coerceAtLeast(1.0)
@@ -320,7 +338,7 @@ object CashFlowForecastEngine {
         val projectedSavings3m = DayBookParserAndHygiene.round2(horizon6.take(3).sumOf { it.projectedNet })
         val projectedSavings6m = DayBookParserAndHygiene.round2(horizon6.sumOf { it.projectedNet })
         val runwayMonths = if (baselineMonthlyExpense > 100.0) {
-            DayBookParserAndHygiene.round2(((currentDebitBalance + cashWalletBalance.coerceAtLeast(0.0) - unpaidShopCreditTotal).coerceAtLeast(0.0)) / baselineMonthlyExpense)
+            DayBookParserAndHygiene.round2(((currentDebitBalance + cashWalletBalance.coerceAtLeast(0.0) - reservedPayables).coerceAtLeast(0.0)) / baselineMonthlyExpense)
         } else 0.0
 
         // 5. Category Velocity Drift (Current Month Projected vs 3-Month Historical Avg, including Cash (Wife) & Other Banks)
@@ -340,10 +358,11 @@ object CashFlowForecastEngine {
 
         val signature = buildDataSignature(
             validDebitTxns = validDebitTxns,
-            offSheetTxns = validOtherBankTxns + validCashWalletTxns + validShopCreditTxns + validWifeCashTxns,
+            offSheetTxns = validSiddharthaTxns + validMyraTxns + validOtherBankTxns + validCashWalletTxns + validShopCreditTxns + validWifeCashTxns,
             ssf = ssf,
             profile = profile,
-            today = today
+            today = today,
+            extraCents = ((clientPayableEscrowTotal + ipoActiveHoldTotal) * 100.0).roundToInt()
         )
 
         val deterministicSuggestions = buildDeterministicRecommendations(
@@ -413,7 +432,13 @@ object CashFlowForecastEngine {
             appendLine("=== VERIFIED LOCAL FORECAST DOSSIER (AS OF ${forecast.asOfDateIso}) ===")
             appendLine("Owner: ${profile.userName} | Currency: $cur | Monthly Budget: ${ExecutiveAnalyticsEngine.formatMoney(cur, profile.monthlySpendBudget)}")
             appendLine("Confidence: ${forecast.confidenceLevel} (${forecast.historicalMonthsAnalyzed} completed months analyzed)")
-            appendLine("Live Balances: Liquid Debit=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance)}, Credit Card=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.creditCardBalance)}, SSF Net Equity=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ssfSummary.netEquity)}, SSF Loan Due=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ssfSummary.totalDueAmount)}")
+            appendLine("Live Balances: Cumulative Liquid=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cumulativeLiquidBalance)} (Nabil Salary=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance)}, Siddhartha=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.siddharthaBalance)}, Myra Nabil=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.myraNabilBalance)}), Credit Card=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.creditCardBalance)}, SSF Net Equity=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ssfSummary.netEquity)}, SSF Loan Due=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ssfSummary.totalDueAmount)}")
+            if (snapshot.ipoActiveHoldTotal > 0.0 || snapshot.ipoAllottedPortfolioTotal > 0.0) {
+                appendLine("IPO C-ASBA Holds: Active Blocked=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ipoActiveHoldTotal)}, Allotted Shares=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.ipoAllottedPortfolioTotal)} (counted in Net Worth, not spendable cash)")
+            }
+            if (snapshot.clientDeals.isNotEmpty()) {
+                appendLine("Client Pass-Through Deals (Namaste Travel): Party/Office Escrow Due=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.clientPayableEscrowTotal)} (already reserved out of Spendable Cash), Realized Personal Margin=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.clientNetMarginTotal)}")
+            }
             if (snapshot.otherBanksBalance != 0.0 || snapshot.otherBanksMonthSpend > 0.0) {
                 appendLine("Other Banks & Wallets: Net Tracked=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.otherBanksBalance)}, Month Spend=${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.otherBanksMonthSpend)}")
             }
@@ -893,14 +918,15 @@ object CashFlowForecastEngine {
         offSheetTxns: List<TransactionRecord>,
         ssf: SsfSummary,
         profile: SecretaryProfile,
-        today: LocalDate
+        today: LocalDate,
+        extraCents: Int = 0
     ): String {
         val last = validDebitTxns.lastOrNull()
         val sumDebit = validDebitTxns.sumOf { it.debit }.roundToInt()
         val sumCredit = validDebitTxns.sumOf { it.credit }.roundToInt()
         val offDebit = offSheetTxns.sumOf { it.debit }.roundToInt()
         val offCredit = offSheetTxns.sumOf { it.credit }.roundToInt()
-        return "${today.format(isoFmt)}|${validDebitTxns.size}|${last?.dateIso}|$sumDebit|$sumCredit|${offSheetTxns.size}|$offDebit|$offCredit|${profile.monthlySpendBudget.roundToInt()}|${ssf.totalDueAmount.roundToInt()}"
+        return "${today.format(isoFmt)}|${validDebitTxns.size}|${last?.dateIso}|$sumDebit|$sumCredit|${offSheetTxns.size}|$offDebit|$offCredit|$extraCents|${profile.monthlySpendBudget.roundToInt()}|${ssf.totalDueAmount.roundToInt()}"
     }
 
     private fun normalizePayeeLabel(raw: String): String {

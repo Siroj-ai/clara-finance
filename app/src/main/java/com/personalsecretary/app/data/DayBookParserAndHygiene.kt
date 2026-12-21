@@ -20,7 +20,8 @@ data class ParsedDayBookBundle(
     val earnings: List<EarningEntry>,
     val abbreviations: List<AbbreviationRule>,
     val hygieneReport: FinancialHygieneReport,
-    val hasSplitItemsTab: Boolean = false
+    val hasSplitItemsTab: Boolean = false,
+    val detectedIpoHolds: List<IpoHoldRecord> = emptyList()
 )
 
 object DayBookParserAndHygiene {
@@ -130,6 +131,8 @@ object DayBookParserAndHygiene {
 
         val rawDebit = extractRows(dataObj["Debit Card"])
         val rawCredit = extractRows(dataObj["Credit Card"])
+        val rawSiddhartha = extractRows(dataObj["Siddhartha Bank"])
+        val rawMyra = extractRows(dataObj["Myra (Nabil)"])
         val rawSsf = extractRows(dataObj["Social Security Fund"])
         val rawEarnings = extractRows(dataObj["Earnings vs Salary"])
         val hasSplitItemsTab = dataObj.containsKey("Split Items")
@@ -143,7 +146,9 @@ object DayBookParserAndHygiene {
             abbreviations = abbreviations,
             syncedLabel = syncedLabel,
             rawSplitItemRows = rawSplitItems,
-            hasSplitItemsTab = hasSplitItemsTab
+            hasSplitItemsTab = hasSplitItemsTab,
+            rawSiddharthaRows = rawSiddhartha,
+            rawMyraRows = rawMyra
         )
     }
 
@@ -171,37 +176,55 @@ object DayBookParserAndHygiene {
         abbreviations: List<AbbreviationRule>,
         syncedLabel: String,
         rawSplitItemRows: List<List<String>> = emptyList(),
-        hasSplitItemsTab: Boolean = false
+        hasSplitItemsTab: Boolean = false,
+        rawSiddharthaRows: List<List<String>> = emptyList(),
+        rawMyraRows: List<List<String>> = emptyList()
     ): ParsedDayBookBundle {
         val activeAbbrev = abbreviations.ifEmpty { defaultAbbreviations() }
         val splitsByUniqueId = parseSplitItemsSheet(rawSplitItemRows)
 
-        val (debitTxns, rawDebitCount, duplicatesRemoved, autoCategorizedCount, anomalies) =
-            cleanAndDeduplicateRows(rawDebitRows, AccountType.DEBIT, activeAbbrev, splitsByUniqueId)
+        val myraResult = cleanAndDeduplicateRows(rawMyraRows, AccountType.MYRA_NABIL, activeAbbrev)
+        val myraOverlapKeys = myraResult.records
+            .map { "${it.dateIso}|${toCents(it.debit)}|${toCents(it.credit)}|${toCents(it.balance)}" }
+            .toHashSet()
 
-        val (creditTxns, _, _, _, _) =
-            cleanAndDeduplicateRows(rawCreditRows, AccountType.CREDIT, activeAbbrev)
+        val debitResult = cleanAndDeduplicateRows(
+            rows = rawDebitRows,
+            accountType = AccountType.DEBIT,
+            abbreviations = activeAbbrev,
+            splitsByUniqueId = splitsByUniqueId,
+            excludeSignatureKeys = myraOverlapKeys
+        )
+        val creditResult = cleanAndDeduplicateRows(rawCreditRows, AccountType.CREDIT, activeAbbrev)
+        val siddharthaResult = cleanAndDeduplicateRows(rawSiddharthaRows, AccountType.SIDDHARTHA, activeAbbrev)
+
+        val pairedBankTxns = pairCrossBankSelfTransfers(
+            debitResult.records + siddharthaResult.records + myraResult.records
+        )
 
         val ssf = parseSsf(rawSsfRows)
         val earnings = parseEarnings(rawEarningsRows)
+        val combinedAnomalies = (debitResult.anomalies + myraResult.anomalies).takeLast(12)
+        val detectedHolds = (debitResult.detectedIpoHolds + myraResult.detectedIpoHolds)
 
         val hygiene = FinancialHygieneReport(
-            rawDebitRows = rawDebitCount,
-            uniqueDebitRows = debitTxns.size,
-            duplicatesRemoved = duplicatesRemoved,
-            autoCategorizedCount = autoCategorizedCount,
-            balanceAnomalies = anomalies.takeLast(12),
+            rawDebitRows = debitResult.rawRowCount,
+            uniqueDebitRows = debitResult.records.size,
+            duplicatesRemoved = debitResult.duplicatesRemoved + siddharthaResult.duplicatesRemoved + myraResult.duplicatesRemoved,
+            autoCategorizedCount = debitResult.autoCategorizedCount + siddharthaResult.autoCategorizedCount + myraResult.autoCategorizedCount,
+            balanceAnomalies = combinedAnomalies,
             ssfRefErrorFixedLocally = ssf.refErrorDetected,
             lastSyncedLabel = syncedLabel
         )
 
         return ParsedDayBookBundle(
-            transactions = debitTxns + creditTxns,
+            transactions = pairedBankTxns + creditResult.records,
             ssfSummary = ssf,
             earnings = earnings,
             abbreviations = activeAbbrev,
             hygieneReport = hygiene,
-            hasSplitItemsTab = hasSplitItemsTab
+            hasSplitItemsTab = hasSplitItemsTab,
+            detectedIpoHolds = detectedHolds
         )
     }
 
@@ -240,14 +263,16 @@ object DayBookParserAndHygiene {
         val rawRowCount: Int,
         val duplicatesRemoved: Int,
         val autoCategorizedCount: Int,
-        val anomalies: List<BalanceAnomaly>
+        val anomalies: List<BalanceAnomaly>,
+        val detectedIpoHolds: List<IpoHoldRecord> = emptyList()
     )
 
     private fun cleanAndDeduplicateRows(
         rows: List<List<String>>,
         accountType: AccountType,
         abbreviations: List<AbbreviationRule>,
-        splitsByUniqueId: Map<String, List<TransactionSplitItem>> = emptyMap()
+        splitsByUniqueId: Map<String, List<TransactionSplitItem>> = emptyMap(),
+        excludeSignatureKeys: Set<String> = emptySet()
     ): CleanedAccountResult {
         if (rows.isEmpty()) {
             return CleanedAccountResult(emptyList(), 0, 0, 0, emptyList())
@@ -261,6 +286,9 @@ object DayBookParserAndHygiene {
 
         val seenKeys = LinkedHashMap<String, TransactionRecord>()
         val seenRawScores = HashMap<String, Int>()
+        val isPrimaryOrSubBank = accountType == AccountType.DEBIT ||
+            accountType == AccountType.SIDDHARTHA ||
+            accountType == AccountType.MYRA_NABIL
 
         for (i in startIndex until rows.size) {
             val row = rows[i]
@@ -272,23 +300,33 @@ object DayBookParserAndHygiene {
             val credit = parseMoney(row[3])
             val balance = parseMoney(row[4])
             val sheetCat = if (row.size >= 6) row[5].trim() else ""
-            val categoryOverride = if (accountType == AccountType.DEBIT && row.size >= 8) row[7].trim() else ""
+            val categoryOverride = if (isPrimaryOrSubBank && row.size >= 8) row[7].trim() else ""
             val sheetUniqueId = if (accountType == AccountType.DEBIT && row.size >= 7) {
                 row[6].trim().uppercase(Locale.US)
             } else {
                 ""
             }
 
-            val hasDateOrOpening = rawDate.isNotEmpty() || desc.contains("Opening Balance", ignoreCase = true)
+            val hasDateOrOpening = rawDate.isNotEmpty() ||
+                desc.contains("Opening Balance", ignoreCase = true) ||
+                desc.contains("Balance Anchor", ignoreCase = true)
             if (!hasDateOrOpening && debit == 0.0 && credit == 0.0) continue
+
+            val dateIso = if (rawDate.isEmpty()) "0000-00-00" else parseToIsoDate(rawDate, dateOrder == DateOrder.DAY_FIRST)
+            if (excludeSignatureKeys.isNotEmpty() && dateIso != "0000-00-00") {
+                val overlapSig = "$dateIso|${toCents(debit)}|${toCents(credit)}|${toCents(balance)}"
+                if (overlapSig in excludeSignatureKeys) {
+                    duplicatesRemoved++
+                    continue
+                }
+            }
 
             rawValidCount++
 
-            val dateIso = if (rawDate.isEmpty()) "0000-00-00" else parseToIsoDate(rawDate, dateOrder == DateOrder.DAY_FIRST)
             // Bank sync scripts frequently re-append raw bank descriptions after the user edits a row's
-            // description/category in Google Sheets. On a single Debit account, identical
+            // description/category in Google Sheets. On a single balance-reporting account, identical
             // (date, debit, credit, resulting running balance) identifies the exact same ledger event.
-            val dedupKey = if (accountType == AccountType.DEBIT && dateIso != "0000-00-00") {
+            val dedupKey = if ((accountType == AccountType.DEBIT || accountType == AccountType.MYRA_NABIL) && dateIso != "0000-00-00") {
                 "${accountType.name}|$dateIso|${toCents(debit)}|${toCents(credit)}|${toCents(balance)}"
             } else {
                 "${accountType.name}|$dateIso|${desc.lowercase(Locale.US)}|${toCents(debit)}|${toCents(credit)}|${toCents(balance)}"
@@ -366,29 +404,62 @@ object DayBookParserAndHygiene {
         val sorted = indexed.sortedWith(compareBy<Pair<Int, TransactionRecord>> { it.second.dateIso }.thenBy { it.first })
             .map { it.second }
 
-        // Running balance verification
+        // Running balance verification & C-ASBA IPO Hold auto-detection
         val anomalies = mutableListOf<BalanceAnomaly>()
         val verified = mutableListOf<TransactionRecord>()
+        val detectedHolds = mutableListOf<IpoHoldRecord>()
         var prevBal: Double? = null
+        val checksRunningBalance = accountType == AccountType.DEBIT || accountType == AccountType.MYRA_NABIL
 
         for (rec in sorted) {
             var isAnomaly = false
             var diff = 0.0
-            if (prevBal != null && accountType == AccountType.DEBIT) {
+            if (prevBal != null && checksRunningBalance) {
                 val expected = round2(prevBal - rec.debit + rec.credit)
                 diff = round2(rec.balance - expected)
                 if (abs(diff) > 0.05) {
-                    isAnomaly = true
-                    anomalies += BalanceAnomaly(
-                        dateIso = rec.dateIso,
-                        description = rec.normalizedDescription.ifBlank { "(No description)" },
-                        expectedBalance = expected,
-                        actualBalance = rec.balance,
-                        difference = diff
-                    )
+                    // Case 1: C-ASBA IPO application hold (e.g., Rs. 5 fee + Rs. 1,000 blocked in Available Balance)
+                    if (isIpoCasbaFee(rec) && diff <= -500.0) {
+                        val holdAmt = round2(-diff)
+                        val company = extractIpoCompanyName(rec)
+                        detectedHolds += IpoHoldRecord(
+                            id = "ipo_${accountType.name.lowercase(Locale.US)}_${rec.dateIso}_${toCents(holdAmt)}_${company.take(12).lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")}",
+                            companyName = company,
+                            appliedDateIso = rec.dateIso,
+                            holdAmount = holdAmt,
+                            feeAmount = rec.debit,
+                            accountType = accountType,
+                            sourceTxFingerprint = rec.fingerprintKey(),
+                            status = "ACTIVE"
+                        )
+                        isAnomaly = false
+                    } else {
+                        // Case 2: Subsequent Available Balance bounce-back releasing an earlier active IPO hold
+                        val matchingHoldIdx = if (diff >= 500.0) {
+                            detectedHolds.indexOfLast { h -> h.isActive && abs(diff - h.holdAmount) <= 1.0 }
+                        } else -1
+                        if (matchingHoldIdx >= 0) {
+                            detectedHolds[matchingHoldIdx] = detectedHolds[matchingHoldIdx].copy(
+                                status = "RELEASED",
+                                resolvedDateIso = rec.dateIso
+                            )
+                            isAnomaly = false
+                        } else {
+                            isAnomaly = true
+                            anomalies += BalanceAnomaly(
+                                dateIso = rec.dateIso,
+                                description = rec.normalizedDescription.ifBlank { "(No description)" },
+                                expectedBalance = expected,
+                                actualBalance = rec.balance,
+                                difference = diff
+                            )
+                        }
+                    }
                 }
             }
-            prevBal = rec.balance
+            if (checksRunningBalance || rec.balance != 0.0) {
+                prevBal = rec.balance
+            }
             verified += rec.copy(isBalanceAnomaly = isAnomaly, balanceDiff = diff)
         }
 
@@ -397,8 +468,58 @@ object DayBookParserAndHygiene {
             rawRowCount = rawValidCount,
             duplicatesRemoved = duplicatesRemoved,
             autoCategorizedCount = autoCategorizedCount,
-            anomalies = anomalies
+            anomalies = anomalies,
+            detectedIpoHolds = detectedHolds
         )
+    }
+
+    /**
+     * Pairs matching bank-to-bank transfers across Nabil Salary (DEBIT), Siddhartha Bank (SIDDHARTHA),
+     * and Myra (MYRA_NABIL) within +/-2 days, allowing up to Rs. 20 for ConnectIPS/Fonepay transfer fees
+     * (e.g., Rs. 147,158 Nabil debit -> Rs. 147,150 Siddhartha credit with Rs. 8 cIPS charge).
+     */
+    fun pairCrossBankSelfTransfers(txns: List<TransactionRecord>): List<TransactionRecord> {
+        val bankAccounts = setOf(AccountType.DEBIT, AccountType.SIDDHARTHA, AccountType.MYRA_NABIL)
+        val result = txns.toMutableList()
+        val matchedCreditIndices = HashSet<Int>()
+
+        fun parseDay(iso: String): LocalDate? =
+            runCatching { LocalDate.parse(iso, isoFormatter) }.getOrNull()
+
+        for (i in result.indices) {
+            val debTx = result[i]
+            if (debTx.accountType !in bankAccounts || debTx.debit <= 0.0 || debTx.credit > 0.0) continue
+            val debDate = parseDay(debTx.dateIso) ?: continue
+            var bestMatchIdx = -1
+            var bestFeeDiff = Double.MAX_VALUE
+            for (j in result.indices) {
+                if (i == j || j in matchedCreditIndices) continue
+                val credTx = result[j]
+                if (credTx.accountType !in bankAccounts || credTx.accountType == debTx.accountType) continue
+                if (credTx.credit <= 0.0 || credTx.debit > 0.0) continue
+                val credDate = parseDay(credTx.dateIso) ?: continue
+                val dayDelta = abs(java.time.temporal.ChronoUnit.DAYS.between(debDate, credDate))
+                if (dayDelta > 2L) continue
+                val feeDiff = round2(debTx.debit - credTx.credit)
+                if (feeDiff in 0.0..20.0 && feeDiff < bestFeeDiff) {
+                    bestFeeDiff = feeDiff
+                    bestMatchIdx = j
+                }
+            }
+            if (bestMatchIdx >= 0) {
+                matchedCreditIndices += bestMatchIdx
+                result[i] = debTx.copy(
+                    category = "Self Transfer",
+                    settledByTxId = debTx.settledByTxId.ifBlank { FLAG_CROSS_BANK_TRANSFER }
+                )
+                val credTx = result[bestMatchIdx]
+                result[bestMatchIdx] = credTx.copy(
+                    category = "Self Transfer",
+                    settledByTxId = credTx.settledByTxId.ifBlank { FLAG_CROSS_BANK_TRANSFER }
+                )
+            }
+        }
+        return result
     }
 
     fun normalizeDescription(description: String, rules: List<AbbreviationRule>): String {
@@ -435,9 +556,34 @@ object DayBookParserAndHygiene {
 
     const val FLAG_MOVED_TO_CASH_WALLET = "moved_to_cash_wallet"
     const val FLAG_SETTLED_SHOP_CREDIT = "settled_shop_credit"
+    const val FLAG_CROSS_BANK_TRANSFER = "cross_bank_transfer"
+    const val FLAG_CLIENT_PASS_THROUGH = "client_pass_through"
+
+    fun isIpoCasbaFee(tx: TransactionRecord): Boolean {
+        if (tx.debit <= 0.0 || tx.debit > 100.0) return false
+        val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+        return (desc.contains("c-asba") || desc.contains("casba") || desc.contains("asba")) &&
+            (desc.contains("ipo") || desc.contains("fee") || desc.contains("fpo"))
+    }
+
+    fun extractIpoCompanyName(tx: TransactionRecord): String {
+        val raw = tx.description.ifBlank { tx.normalizedDescription }.trim()
+        val afterIpo = raw.substringAfter("IPO", "").trimStart(' ', '-', ':', '/')
+        val candidate = if (afterIpo.isNotBlank()) afterIpo else raw.substringAfter("Fee", raw).trimStart(' ', '-', ':', '/')
+        return candidate.ifBlank { "IPO Application" }.take(44)
+    }
+
+    fun isNamasteOrPartyPayment(tx: TransactionRecord): Boolean {
+        if (tx.debit <= 0.0) return false
+        val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+        return desc.contains("namaste travel") || desc.contains("rezlive") || desc.contains("gaia")
+    }
 
     fun isAtmWithdrawal(tx: TransactionRecord): Boolean {
-        if (tx.accountType != AccountType.DEBIT || tx.debit <= 0.0) return false
+        val isBank = tx.accountType == AccountType.DEBIT ||
+            tx.accountType == AccountType.SIDDHARTHA ||
+            tx.accountType == AccountType.MYRA_NABIL
+        if (!isBank || tx.debit <= 0.0) return false
         val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
         return desc.contains("atm wdl") ||
             desc.contains("atm withdrawal") ||
@@ -447,7 +593,13 @@ object DayBookParserAndHygiene {
 
     fun isSelfTransfer(tx: TransactionRecord): Boolean {
         if (tx.category.equals("Self Transfer", ignoreCase = true)) return true
-        if (tx.settledByTxId == FLAG_MOVED_TO_CASH_WALLET || tx.settledByTxId == FLAG_SETTLED_SHOP_CREDIT) {
+        if (tx.category.equals("Client Pass-Through", ignoreCase = true)) return true
+        if (tx.isClientPassThrough) return true
+        if (tx.settledByTxId == FLAG_MOVED_TO_CASH_WALLET ||
+            tx.settledByTxId == FLAG_SETTLED_SHOP_CREDIT ||
+            tx.settledByTxId == FLAG_CROSS_BANK_TRANSFER ||
+            tx.settledByTxId == FLAG_CLIENT_PASS_THROUGH
+        ) {
             return true
         }
         val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
@@ -459,13 +611,18 @@ object DayBookParserAndHygiene {
             lowerDescription.contains("own account") ||
             lowerDescription.contains("own bank") ||
             lowerDescription.contains("internal transfer") ||
+            lowerDescription.contains("balance anchor") ||
             lowerDescription.contains("esewa load") ||
             lowerDescription.contains("load esewa") ||
             lowerDescription.contains("khalti load") ||
             lowerDescription.contains("load khalti") ||
             lowerDescription.contains("wallet load") ||
             lowerDescription.contains("imepay load") ||
-            lowerDescription.contains("connectips self")
+            lowerDescription.contains("connectips self") ||
+            lowerDescription.contains("/self/") ||
+            lowerDescription.contains("-self ") ||
+            lowerDescription.endsWith("-self") ||
+            lowerDescription.contains("cips fund trf frm ips")
 
     /**
      * Identifies bank-to-bank or wallet transfers that move money without representing lifestyle

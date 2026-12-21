@@ -46,7 +46,9 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 sort_order INTEGER NOT NULL,
                 splits_json TEXT NOT NULL DEFAULT '',
                 funding_source TEXT NOT NULL DEFAULT '',
-                settled_by_tx_id TEXT NOT NULL DEFAULT ''
+                settled_by_tx_id TEXT NOT NULL DEFAULT '',
+                deal_id TEXT NOT NULL DEFAULT '',
+                deal_role TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -90,6 +92,9 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             runCatching { db.execSQL(stmt) }
         }
         settlementMigrationStatements(oldVersion).forEach { stmt ->
+            runCatching { db.execSQL(stmt) }
+        }
+        clientDealsAndIpoMigrationStatements(oldVersion).forEach { stmt ->
             runCatching { db.execSQL(stmt) }
         }
     }
@@ -181,16 +186,20 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 }
             }
 
-            // Preserve local settlement / ATM-transfer flags on Debit Card rows across sync refreshes
-            val savedSettlementByFp = HashMap<String, String>()
+            // Preserve local settlement / ATM-transfer / Client-Deal link flags on synced bank rows across sync refreshes
+            data class SavedTxMeta(val settledBy: String, val dealId: String, val dealRole: String)
+            val savedMetaByFp = HashMap<String, SavedTxMeta>()
             db.rawQuery(
-                "SELECT account_type, date_iso, debit, credit, balance, settled_by_tx_id FROM transactions WHERE account_type = 'DEBIT' AND settled_by_tx_id != ''",
+                "SELECT account_type, date_iso, debit, credit, balance, settled_by_tx_id, deal_id, deal_role FROM transactions WHERE account_type IN ('DEBIT','SIDDHARTHA','MYRA_NABIL') AND (settled_by_tx_id != '' OR deal_id != '' OR deal_role != '')",
                 null
             ).use { c ->
                 while (c.moveToNext()) {
                     val fp = "${c.getString(0)}|${c.getString(1)}|${Math.round(c.getDouble(2) * 100.0)}|${Math.round(c.getDouble(3) * 100.0)}|${Math.round(c.getDouble(4) * 100.0)}"
-                    val flag = c.getString(5).orEmpty()
-                    if (flag.isNotBlank()) savedSettlementByFp[fp] = flag
+                    savedMetaByFp[fp] = SavedTxMeta(
+                        settledBy = c.getString(5).orEmpty(),
+                        dealId = c.getString(6).orEmpty(),
+                        dealRole = c.getString(7).orEmpty()
+                    )
                 }
             }
 
@@ -232,7 +241,10 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                     put("sort_order", index)
                     put("splits_json", splitsJsonStr)
                     put("funding_source", tx.fundingSource)
-                    put("settled_by_tx_id", tx.settledByTxId.ifBlank { savedSettlementByFp[fp].orEmpty() })
+                    val savedMeta = savedMetaByFp[fp]
+                    put("settled_by_tx_id", tx.settledByTxId.ifBlank { savedMeta?.settledBy.orEmpty() })
+                    put("deal_id", tx.dealId.ifBlank { savedMeta?.dealId.orEmpty() })
+                    put("deal_role", tx.dealRole.ifBlank { savedMeta?.dealRole.orEmpty() })
                 }
                 db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -274,6 +286,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             put("splits_json", encodeSplitsJson(tx.splits))
             put("funding_source", tx.fundingSource)
             put("settled_by_tx_id", tx.settledByTxId)
+            put("deal_id", tx.dealId)
+            put("deal_role", tx.dealRole)
         }
         db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         if (tx.splits.isNotEmpty()) {
@@ -307,6 +321,44 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+    }
+
+    suspend fun updateTransactionDealLink(
+        txId: String,
+        dealId: String,
+        dealRole: String,
+        newCategory: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val cv = ContentValues().apply {
+            put("deal_id", dealId)
+            put("deal_role", dealRole)
+            if (dealId.isNotBlank()) {
+                put("settled_by_tx_id", DayBookParserAndHygiene.FLAG_CLIENT_PASS_THROUGH)
+            }
+            if (!newCategory.isNullOrBlank()) {
+                put("category", newCategory)
+                put("auto_categorized", 0)
+            }
+        }
+        writableDatabase.update("transactions", cv, "id = ?", arrayOf(txId))
+    }
+
+    suspend fun loadIpoHolds(): List<IpoHoldRecord> = withContext(Dispatchers.IO) {
+        val raw = getKv(KEY_IPO_HOLDS) ?: return@withContext emptyList()
+        runCatching { json.decodeFromString<List<IpoHoldRecord>>(raw) }.getOrDefault(emptyList())
+    }
+
+    suspend fun saveIpoHolds(holds: List<IpoHoldRecord>) = withContext(Dispatchers.IO) {
+        putKv(KEY_IPO_HOLDS, json.encodeToString(holds))
+    }
+
+    suspend fun loadClientDeals(): List<ClientDealRecord> = withContext(Dispatchers.IO) {
+        val raw = getKv(KEY_CLIENT_DEALS) ?: return@withContext emptyList()
+        runCatching { json.decodeFromString<List<ClientDealRecord>>(raw) }.getOrDefault(emptyList())
+    }
+
+    suspend fun saveClientDeals(deals: List<ClientDealRecord>) = withContext(Dispatchers.IO) {
+        putKv(KEY_CLIENT_DEALS, json.encodeToString(deals))
     }
 
     suspend fun updateTransactionDetails(
@@ -418,7 +470,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
     suspend fun loadTransactions(): List<TransactionRecord> = withContext(Dispatchers.IO) {
         val out = mutableListOf<TransactionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, account_type, date_iso, raw_date, description, normalized_description, debit, credit, balance, category, auto_categorized, is_balance_anomaly, balance_diff, splits_json, funding_source, settled_by_tx_id FROM transactions ORDER BY sort_order ASC",
+            "SELECT id, account_type, date_iso, raw_date, description, normalized_description, debit, credit, balance, category, auto_categorized, is_balance_anomaly, balance_diff, splits_json, funding_source, settled_by_tx_id, deal_id, deal_role FROM transactions ORDER BY sort_order ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -438,7 +490,9 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                     balanceDiff = c.getDouble(12),
                     splits = decodeSplitsJson(c.getString(13)),
                     fundingSource = c.getString(14).orEmpty(),
-                    settledByTxId = c.getString(15).orEmpty()
+                    settledByTxId = c.getString(15).orEmpty(),
+                    dealId = c.getString(16).orEmpty(),
+                    dealRole = c.getString(17).orEmpty()
                 )
             }
         }
@@ -574,7 +628,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "clara_finance.db"
-        private const val DB_VERSION = 8
+        private const val DB_VERSION = 9
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"
@@ -583,5 +637,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         private const val KEY_LATEST_BRIEFING = "latest_briefing_v1"
         private const val KEY_GEMINI_FORECAST = "gemini_forecast_v1"
         private const val KEY_LAST_DAYBOOK_SYNC_MS = "last_daybook_sync_ms_v1"
+        private const val KEY_IPO_HOLDS = "ipo_holds_v1"
+        private const val KEY_CLIENT_DEALS = "client_deals_v1"
     }
 }

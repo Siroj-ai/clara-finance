@@ -17,7 +17,9 @@ object ExecutiveAnalyticsEngine {
         earnings: List<EarningEntry>,
         hygiene: FinancialHygieneReport,
         profile: SecretaryProfile,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        ipoHolds: List<IpoHoldRecord> = emptyList(),
+        clientDeals: List<ClientDealRecord> = emptyList()
     ): ExecutiveSnapshot {
         val todayIso = today.format(isoFmt)
         val yesterdayIso = today.minusDays(1).format(isoFmt)
@@ -25,6 +27,8 @@ object ExecutiveAnalyticsEngine {
 
         val debitTxns = transactions.filter { it.accountType == AccountType.DEBIT }
         val creditTxns = transactions.filter { it.accountType == AccountType.CREDIT }
+        val siddharthaTxns = transactions.filter { it.accountType == AccountType.SIDDHARTHA }
+        val myraTxns = transactions.filter { it.accountType == AccountType.MYRA_NABIL }
         val otherBankTxns = transactions.filter { it.accountType == AccountType.OTHER_BANK }
         val wifeCashTxns = transactions.filter { it.accountType == AccountType.WIFE_CASH }
         val cashWalletTxns = transactions.filter { it.accountType == AccountType.CASH_WALLET }
@@ -32,8 +36,31 @@ object ExecutiveAnalyticsEngine {
 
         val debitBalance = debitTxns.lastOrNull()?.balance ?: 0.0
         val creditBalance = creditTxns.lastOrNull()?.balance ?: 0.0
+        val siddharthaBalance = siddharthaTxns.lastOrNull { it.balance != 0.0 }?.balance
+            ?: siddharthaTxns.lastOrNull()?.balance
+            ?: 0.0
+        val myraNabilBalance = myraTxns.lastOrNull()?.balance ?: 0.0
         val otherBanksBalance = DayBookParserAndHygiene.round2(otherBankTxns.sumOf { it.credit - it.debit })
         val cashWalletBalance = DayBookParserAndHygiene.round2(cashWalletTxns.sumOf { it.credit - it.debit })
+        val cumulativeLiquidBalance = DayBookParserAndHygiene.round2(
+            debitBalance + siddharthaBalance + myraNabilBalance + cashWalletBalance.coerceAtLeast(0.0)
+        )
+
+        val activeIpoHolds = ipoHolds.filter { it.isActive }
+        val ipoActiveHoldTotal = DayBookParserAndHygiene.round2(activeIpoHolds.sumOf { it.holdAmount })
+        val ipoAllottedPortfolioTotal = DayBookParserAndHygiene.round2(
+            ipoHolds.filter { it.isAllotted }.sumOf { it.holdAmount }
+        )
+
+        val clientPayableEscrowTotal = DayBookParserAndHygiene.round2(clientDeals.sumOf { it.payableRemaining })
+        val clientNetMarginTotal = DayBookParserAndHygiene.round2(clientDeals.sumOf { it.realizedNetMargin })
+        val clientNetMarginMonth = DayBookParserAndHygiene.round2(
+            clientDeals.filter { it.createdDateIso.startsWith(currentMonthKey) }.sumOf { it.realizedNetMargin }
+        )
+        val clientNetMargin30d = DayBookParserAndHygiene.round2(
+            clientDeals.filter { it.createdDateIso >= today.minusDays(29).format(isoFmt) }.sumOf { it.realizedNetMargin }
+        )
+
         val unpaidShopItems = shopCreditTxns.filter { it.isUnpaidShopCredit }
         val unpaidShopCreditTotal = DayBookParserAndHygiene.round2(unpaidShopItems.sumOf { it.debit })
         val unpaidShopCreditByShop = unpaidShopItems
@@ -42,28 +69,33 @@ object ExecutiveAnalyticsEngine {
             .entries
             .sortedByDescending { it.value }
             .associate { it.key to it.value }
+        val trueSpendableCash = DayBookParserAndHygiene.round2(
+            cumulativeLiquidBalance - clientPayableEscrowTotal - unpaidShopCreditTotal
+        )
         val earningsTotal = earnings.sumOf { it.amount }
         val earningsMonthLabel = earnings.firstOrNull()?.monthLabel.orEmpty()
 
         val netWorth = DayBookParserAndHygiene.round2(
-            debitBalance +
+            cumulativeLiquidBalance +
+                ipoActiveHoldTotal +
+                ipoAllottedPortfolioTotal +
                 creditBalance +
-                cashWalletBalance.coerceAtLeast(0.0) +
                 otherBanksBalance.coerceAtLeast(0.0) -
-                unpaidShopCreditTotal +
+                unpaidShopCreditTotal -
+                clientPayableEscrowTotal +
                 ssf.netEquity
         )
 
         val activeMonthKey = currentMonthKey
         val active30Start = today.minusDays(29).format(isoFmt)
 
-        val ownBankTxns = debitTxns + otherBankTxns + cashWalletTxns + shopCreditTxns
+        val ownBankTxns = debitTxns + siddharthaTxns + myraTxns + otherBankTxns + cashWalletTxns + shopCreditTxns
         val ownBankNonTransferTxns = ownBankTxns.filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }
         val allConsumptionTxns = (ownBankTxns + wifeCashTxns)
             .filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }
 
         val monthTxns = ownBankNonTransferTxns.filter { it.dateIso.startsWith(activeMonthKey) }
-        val currentMonthIncome = DayBookParserAndHygiene.round2(monthTxns.sumOf { it.credit })
+        val currentMonthIncome = DayBookParserAndHygiene.round2(monthTxns.sumOf { it.credit } + clientNetMarginMonth)
         val currentMonthExpense = DayBookParserAndHygiene.round2(monthTxns.sumOf { it.debit })
 
         val otherBanksMonthSpend = DayBookParserAndHygiene.round2(
@@ -95,7 +127,7 @@ object ExecutiveAnalyticsEngine {
 
         val txns30d = ownBankNonTransferTxns.filter { it.dateIso >= active30Start && it.dateIso != "0000-00-00" }
         val consumption30d = allConsumptionTxns.filter { it.dateIso >= active30Start && it.dateIso != "0000-00-00" }
-        val last30Income = DayBookParserAndHygiene.round2(txns30d.sumOf { it.credit })
+        val last30Income = DayBookParserAndHygiene.round2(txns30d.sumOf { it.credit } + clientNetMargin30d)
         val last30Expense = DayBookParserAndHygiene.round2(txns30d.sumOf { it.debit })
         val consumption30dTotal = DayBookParserAndHygiene.round2(consumption30d.sumOf { it.debit })
         val dailyBurn30d = DayBookParserAndHygiene.round2(last30Expense / 30.0)
@@ -146,7 +178,7 @@ object ExecutiveAnalyticsEngine {
         )
         val emergencyBuffer = maxOf(profile.monthlySpendBudget, 35000.0)
         val investableSurplus = DayBookParserAndHygiene.round2(
-            (debitBalance + cashWalletBalance.coerceAtLeast(0.0) - abs(creditBalance) - unpaidShopCreditTotal - emergencyBuffer).coerceAtLeast(0.0)
+            (cumulativeLiquidBalance - abs(creditBalance) - unpaidShopCreditTotal - clientPayableEscrowTotal - emergencyBuffer).coerceAtLeast(0.0)
         )
 
         // Daily Expense Analytics & Personalized Daily Coaching (14-day window)
@@ -249,10 +281,14 @@ object ExecutiveAnalyticsEngine {
         )
 
         val insights = buildInsights(
-            debitBalance = debitBalance,
+            debitBalance = cumulativeLiquidBalance,
             creditBalance = creditBalance,
             unpaidShopCreditTotal = unpaidShopCreditTotal,
             unpaidShopCreditByShop = unpaidShopCreditByShop,
+            ipoActiveHoldTotal = ipoActiveHoldTotal,
+            activeIpoHoldsCount = activeIpoHolds.size,
+            clientPayableEscrowTotal = clientPayableEscrowTotal,
+            clientNetMarginTotal = clientNetMarginTotal,
             ssf = ssf,
             currentMonthExpense = currentMonthExpense,
             last30Expense = last30Expense,
@@ -269,7 +305,9 @@ object ExecutiveAnalyticsEngine {
             transactions = transactions,
             ssf = ssf,
             profile = profile,
-            today = today
+            today = today,
+            clientPayableEscrowTotal = clientPayableEscrowTotal,
+            ipoActiveHoldTotal = ipoActiveHoldTotal
         )
 
         return ExecutiveSnapshot(
@@ -315,7 +353,19 @@ object ExecutiveAnalyticsEngine {
             cashWalletMonthSpend = cashWalletMonthSpend,
             unpaidShopCreditTotal = unpaidShopCreditTotal,
             unpaidShopCreditByShop = unpaidShopCreditByShop,
-            shopCreditMonthSpend = shopCreditMonthSpend
+            shopCreditMonthSpend = shopCreditMonthSpend,
+            siddharthaBalance = siddharthaBalance,
+            myraNabilBalance = myraNabilBalance,
+            cumulativeLiquidBalance = cumulativeLiquidBalance,
+            trueSpendableCash = trueSpendableCash,
+            ipoActiveHoldTotal = ipoActiveHoldTotal,
+            ipoAllottedPortfolioTotal = ipoAllottedPortfolioTotal,
+            activeIpoHolds = activeIpoHolds,
+            allIpoHolds = ipoHolds,
+            clientDeals = clientDeals,
+            clientPayableEscrowTotal = clientPayableEscrowTotal,
+            clientNetMarginTotal = clientNetMarginTotal,
+            clientNetMarginMonth = clientNetMarginMonth
         )
     }
 
@@ -480,6 +530,10 @@ object ExecutiveAnalyticsEngine {
         creditBalance: Double,
         unpaidShopCreditTotal: Double,
         unpaidShopCreditByShop: Map<String, Double>,
+        ipoActiveHoldTotal: Double,
+        activeIpoHoldsCount: Int,
+        clientPayableEscrowTotal: Double,
+        clientNetMarginTotal: Double,
         ssf: SsfSummary,
         currentMonthExpense: Double,
         last30Expense: Double,
@@ -567,6 +621,28 @@ object ExecutiveAnalyticsEngine {
             )
         }
 
+        if (clientPayableEscrowTotal > 0.0) {
+            list += ExecutiveInsight(
+                id = "client_escrow_due",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.CAUTION,
+                title = "Client Party Payable (Escrow): ${formatMoney(cur, clientPayableEscrowTotal)}",
+                detail = "Funds held for Namaste Travel / office remittance are reserved out of True Spendable Cash (realized net margin so far: ${formatMoney(cur, clientNetMarginTotal)}).",
+                recommendation = "When you remit to Namaste Travel Pvt Ltd, tap that bank debit row and link it to the Client Deal so it never counts as personal spending."
+            )
+        }
+
+        if (ipoActiveHoldTotal > 0.0) {
+            list += ExecutiveInsight(
+                id = "ipo_active_hold",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.INFO,
+                title = "IPO C-ASBA Hold: ${formatMoney(cur, ipoActiveHoldTotal)} ($activeIpoHoldsCount active)",
+                detail = "Blocked by your bank until IPO allotment — excluded from spendable cash, preserved in Net Worth, and zero impact on monthly spending.",
+                recommendation = "Once IPO results publish, mark it Allotted (moves to Shares Portfolio) or Not Allotted (releases back to bank balance)."
+            )
+        }
+
         if (unpaidShopCreditTotal >= 500.0) {
             val shopBreakdown = unpaidShopCreditByShop.entries.take(3).joinToString(", ") { (shop, amt) ->
                 "$shop: ${formatMoney(cur, amt)}"
@@ -625,7 +701,14 @@ object ExecutiveAnalyticsEngine {
                 )
             }
         }
-        sb.appendLine("- Liquid Debit Balance: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus (after CC & monthly buffer): ${formatMoney(c, snapshot.investableSurplus)}")
+        sb.appendLine("- Cumulative Liquid Cash: ${formatMoney(c, snapshot.cumulativeLiquidBalance)} (Nabil Salary: ${formatMoney(c, snapshot.debitBalance)} | Siddhartha Bank: ${formatMoney(c, snapshot.siddharthaBalance)} | Myra Nabil: ${formatMoney(c, snapshot.myraNabilBalance)} | Cash Wallet: ${formatMoney(c, snapshot.cashWalletBalance)})")
+        sb.appendLine("- True Spendable Cash (after Client Escrow & Shop Khata): ${formatMoney(c, snapshot.trueSpendableCash)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus: ${formatMoney(c, snapshot.investableSurplus)}")
+        if (snapshot.ipoActiveHoldTotal > 0.0 || snapshot.ipoAllottedPortfolioTotal > 0.0) {
+            sb.appendLine("- IPO / C-ASBA: Active Blocked Hold ${formatMoney(c, snapshot.ipoActiveHoldTotal)} (${snapshot.activeIpoHolds.size} pending) | Allotted IPO Shares ${formatMoney(c, snapshot.ipoAllottedPortfolioTotal)}")
+        }
+        if (snapshot.clientDeals.isNotEmpty()) {
+            sb.appendLine("- Client Pass-Through Deals (Namaste Travel / Agency): Escrow Payable ${formatMoney(c, snapshot.clientPayableEscrowTotal)} | Realized Personal Margin Total ${formatMoney(c, snapshot.clientNetMarginTotal)} (This month: ${formatMoney(c, snapshot.clientNetMarginMonth)})")
+        }
         if (snapshot.otherBanksBalance != 0.0 || snapshot.otherBanksMonthSpend > 0.0) {
             sb.appendLine("- Other Banks & Wallets: Net Tracked Balance ${formatMoney(c, snapshot.otherBanksBalance)} | Month Spend ${formatMoney(c, snapshot.otherBanksMonthSpend)}")
         }
@@ -769,6 +852,8 @@ object ExecutiveAnalyticsEngine {
         val acct = when (tx.accountType) {
             AccountType.DEBIT -> ""
             AccountType.CREDIT -> "[CC] "
+            AccountType.SIDDHARTHA -> "[Siddhartha] "
+            AccountType.MYRA_NABIL -> "[Myra·Nabil] "
             AccountType.OTHER_BANK -> "[${tx.accountType.displayLabel(tx.fundingSource)}] "
             AccountType.WIFE_CASH -> "[Cash·Wife] "
             AccountType.CASH_WALLET -> "[CashWallet] "

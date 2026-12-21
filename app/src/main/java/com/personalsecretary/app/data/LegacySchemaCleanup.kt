@@ -38,4 +38,14 @@ internal fun settlementMigrationStatements(oldVersion: Int): List<String> =
         emptyList()
     }
 
-internal const val SYNCED_ACCOUNTS_DELETE_WHERE = "account_type IN ('DEBIT', 'CREDIT')"
+internal fun clientDealsAndIpoMigrationStatements(oldVersion: Int): List<String> =
+    if (oldVersion < 9) {
+        listOf(
+            "ALTER TABLE transactions ADD COLUMN deal_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transactions ADD COLUMN deal_role TEXT NOT NULL DEFAULT ''"
+        )
+    } else {
+        emptyList()
+    }
+
+internal const val SYNCED_ACCOUNTS_DELETE_WHERE = "account_type IN ('DEBIT', 'CREDIT', 'SIDDHARTHA', 'MYRA_NABIL')"

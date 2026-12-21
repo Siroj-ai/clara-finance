@@ -438,6 +438,8 @@ class AdvisorToolBox(
 
     private fun parseAccountType(raw: String?): AccountType = when (raw?.trim()?.lowercase(Locale.US)) {
         "credit", "credit_card" -> AccountType.CREDIT
+        "siddhartha", "siddhartha_bank", "sbl" -> AccountType.SIDDHARTHA
+        "myra", "myra_nabil", "daughter" -> AccountType.MYRA_NABIL
         "other_bank", "other", "wallet", "esewa", "khalti" -> AccountType.OTHER_BANK
         "wife_cash", "cash_wife", "wife", "pocket_cash" -> AccountType.WIFE_CASH
         "cash_wallet", "atm_cash", "cash" -> AccountType.CASH_WALLET
@@ -446,8 +448,10 @@ class AdvisorToolBox(
     }
 
     private fun matchesAccountScope(tx: TransactionRecord, scope: String): Boolean = when (scope) {
-        "debit_card", "debit" -> tx.accountType == AccountType.DEBIT
+        "debit_card", "debit", "nabil" -> tx.accountType == AccountType.DEBIT
         "credit_card", "credit" -> tx.accountType == AccountType.CREDIT
+        "siddhartha", "siddhartha_bank", "sbl" -> tx.accountType == AccountType.SIDDHARTHA
+        "myra", "myra_nabil" -> tx.accountType == AccountType.MYRA_NABIL
         "other_bank", "other_banks" -> tx.accountType == AccountType.OTHER_BANK
         "wife_cash", "cash_wife" -> tx.accountType == AccountType.WIFE_CASH
         "cash_wallet", "atm_cash" -> tx.accountType == AccountType.CASH_WALLET
@@ -724,6 +728,49 @@ class AdvisorToolBox(
             put("as_of_date", today.format(DateTimeFormatter.ISO_LOCAL_DATE))
             put("liquid_debit_balance", snapshot.debitBalance)
             put("liquid_debit_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.debitBalance))
+            put("siddhartha_bank_balance", snapshot.siddharthaBalance)
+            put("siddhartha_bank_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.siddharthaBalance))
+            put("myra_nabil_balance", snapshot.myraNabilBalance)
+            put("myra_nabil_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.myraNabilBalance))
+            put("cumulative_liquid_balance", snapshot.cumulativeLiquidBalance)
+            put("cumulative_liquid_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.cumulativeLiquidBalance))
+            put("true_spendable_cash", snapshot.trueSpendableCash)
+            put("true_spendable_cash_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.trueSpendableCash))
+            put("ipo_active_hold_total", snapshot.ipoActiveHoldTotal)
+            put("ipo_active_hold_total_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.ipoActiveHoldTotal))
+            put("ipo_allotted_portfolio_total", snapshot.ipoAllottedPortfolioTotal)
+            put("ipo_allotted_portfolio_total_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.ipoAllottedPortfolioTotal))
+            put("client_payable_escrow_total", snapshot.clientPayableEscrowTotal)
+            put("client_payable_escrow_total_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.clientPayableEscrowTotal))
+            put("client_net_margin_total", snapshot.clientNetMarginTotal)
+            put("client_net_margin_total_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.clientNetMarginTotal))
+            put("client_net_margin_month_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.clientNetMarginMonth))
+            if (snapshot.activeIpoHolds.isNotEmpty()) {
+                put("active_ipo_holds", buildJsonArray {
+                    snapshot.activeIpoHolds.forEach { h ->
+                        add(buildJsonObject {
+                            put("company", h.companyName)
+                            put("date", h.appliedDateIso)
+                            put("hold_amount", h.holdAmount)
+                            put("account", h.accountType.displayLabel())
+                        })
+                    }
+                })
+            }
+            if (snapshot.clientDeals.isNotEmpty()) {
+                put("client_deals", buildJsonArray {
+                    snapshot.clientDeals.take(10).forEach { d ->
+                        add(buildJsonObject {
+                            put("client", d.clientName)
+                            put("party", d.partyName)
+                            put("status", d.status)
+                            put("received", d.clientReceived)
+                            put("payable_remaining", d.payableRemaining)
+                            put("net_margin", d.realizedNetMargin)
+                        })
+                    }
+                })
+            }
             put("credit_card_balance", snapshot.creditCardBalance)
             put("credit_card_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.creditCardBalance))
             put("other_banks_balance", snapshot.otherBanksBalance)
@@ -1119,7 +1166,7 @@ class AdvisorToolBox(
                 friendlyStatus = "Querying Day Book ledger totals...",
                 params = listOf(
                     AdvisorToolParamSpec("direction", "string", "Which cash-flow side to sum: 'debit' (outflows/spending), 'credit' (inflows/receipts), or 'both'. Default 'debit'.", listOf("debit", "credit", "both")),
-                    AdvisorToolParamSpec("account", "string", "Account scope: 'all', 'debit_card', 'credit_card', 'cash_wallet', 'shop_credit', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "credit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
+                    AdvisorToolParamSpec("account", "string", "Account scope: 'all', 'debit_card', 'siddhartha', 'myra_nabil', 'credit_card', 'cash_wallet', 'shop_credit', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "siddhartha", "myra_nabil", "credit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
                     AdvisorToolParamSpec("start_date", "string", "Optional inclusive start date in YYYY-MM-DD format. Omit for all-time start."),
                     AdvisorToolParamSpec("end_date", "string", "Optional inclusive end date in YYYY-MM-DD format. Omit for latest synced date."),
                     AdvisorToolParamSpec("category", "string", "Optional category substring filter (e.g. 'Salary & Income', 'Food & Dining', 'Alcohol', 'Cigarette', 'Transfers')."),
@@ -1137,7 +1184,7 @@ class AdvisorToolBox(
                     AdvisorToolParamSpec("query", "string", "Optional substring to match in description, split items, or category."),
                     AdvisorToolParamSpec("category", "string", "Optional category substring filter."),
                     AdvisorToolParamSpec("direction", "string", "Filter by 'debit', 'credit', or 'both'. Default 'both'.", listOf("debit", "credit", "both")),
-                    AdvisorToolParamSpec("account", "string", "Filter by 'all', 'debit_card', 'credit_card', 'cash_wallet', 'shop_credit', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "credit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
+                    AdvisorToolParamSpec("account", "string", "Filter by 'all', 'debit_card', 'siddhartha', 'myra_nabil', 'credit_card', 'cash_wallet', 'shop_credit', 'other_bank', or 'wife_cash'. Default 'all'.", listOf("all", "debit_card", "siddhartha", "myra_nabil", "credit_card", "cash_wallet", "shop_credit", "other_bank", "wife_cash")),
                     AdvisorToolParamSpec("start_date", "string", "Optional inclusive start date YYYY-MM-DD."),
                     AdvisorToolParamSpec("end_date", "string", "Optional inclusive end date YYYY-MM-DD."),
                     AdvisorToolParamSpec("min_amount", "number", "Optional minimum transaction amount."),
@@ -1181,7 +1228,7 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_RUN_SQL_QUERY,
-                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc financial analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'|'CASH_WALLET'|'SHOP_CREDIT'|'OTHER_BANK'|'WIFE_CASH'], funding_source, settled_by_tx_id, date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), transaction_splits(tx_fingerprint, splits_json, updated_at). Filter out date_iso='0000-00-00' in financial queries.",
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc financial analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions). Allowed tables & columns: transactions(account_type ['DEBIT'|'SIDDHARTHA'|'MYRA_NABIL'|'CREDIT'|'CASH_WALLET'|'SHOP_CREDIT'|'OTHER_BANK'|'WIFE_CASH'], funding_source, settled_by_tx_id, deal_id, deal_role, date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), transaction_splits(tx_fingerprint, splits_json, updated_at). Filter out date_iso='0000-00-00' in financial queries.",
                 friendlyStatus = "Running SQLite analytics query...",
                 requiresActionDelegate = true,
                 params = listOf(

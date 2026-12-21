@@ -5,10 +5,12 @@ import com.personalsecretary.app.ai.GeminiCloudAdvisorClient
 import com.personalsecretary.app.ai.GeminiHttpResult
 import com.personalsecretary.app.data.AccountType
 import com.personalsecretary.app.data.CashFlowForecastEngine
+import com.personalsecretary.app.data.ClientDealRecord
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.EarningEntry
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.FinancialHygieneReport
+import com.personalsecretary.app.data.IpoHoldRecord
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.TransactionRecord
@@ -551,5 +553,153 @@ class CashFlowForecastAndGeminiTest {
         // Expense and Net Worth remain IDENTICAL after settlement (bank -1.5k cancels unpaid khata -1.5k -> 0 net change)!
         assertEquals(unpaidSnap.currentMonthExpense, settledSnap.currentMonthExpense, 0.01)
         assertEquals(unpaidSnap.netWorthEstimate, settledSnap.netWorthEstimate, 0.01)
+    }
+
+    @Test
+    fun multiBankCumulativeBalanceCrossBankFeePairingIpoHoldAndClientDealMargin() {
+        val rawDebit = listOf(
+            listOf("Date", "Description", "Debit", "Credit", "Balance", "Category"),
+            listOf("11/29/2026", "Opening", "", "150000", "150000.00", "Salary & Income"),
+            // Real Nabil -> Siddhartha transfer with Rs. 8 ConnectIPS fee
+            listOf("11/30/2026", "ACCOUNTFT:Siroj Gurung-Transfer", "147158", "", "2842.00", "Transfers"),
+            // Overlapping Myra IPO row inside Debit Card that must be deduplicated cleanly
+            listOf("12/6/2026", "C-ASBA FEE - IPO - HIM PARBAT HYDROPOWER LIMITED", "5", "", "95.22", "Financial & Investments"),
+            listOf("12/21/2026", "khaja", "130", "", "999.24", "Food & Dining")
+        )
+        val rawSiddhartha = listOf(
+            listOf("Date", "Description", "Debit", "Credit", "Balance", "Category"),
+            listOf("11/30/2026", "cIPS Fund Trf frm IPS E-PAYMENT I-", "", "147150", "", "Transfers"),
+            listOf("12/21/2026", "Balance Anchor (BankSmart Verified)", "", "", "7661.71", "Self Transfer")
+        )
+        val rawMyra = listOf(
+            listOf("Date", "Description", "Debit", "Credit", "Balance", "Category"),
+            listOf("12/4/2026", "SIROJ GURUNG", "", "100", "1100.22", "Self Transfer"),
+            listOf("12/6/2026", "C-ASBA FEE - IPO - HIM PARBAT HYDROPOWER LIMITED", "5", "", "95.22", "Financial & Investments"),
+            listOf("12/20/2026", "cig", "10", "", "236.22", "Cigarette")
+        )
+
+        val bundle = DayBookParserAndHygiene.buildBundle(
+            rawDebitRows = rawDebit,
+            rawCreditRows = emptyList(),
+            rawSsfRows = emptyList(),
+            rawEarningsRows = emptyList(),
+            abbreviations = DayBookParserAndHygiene.defaultAbbreviations(),
+            syncedLabel = "Test",
+            rawSiddharthaRows = rawSiddhartha,
+            rawMyraRows = rawMyra
+        )
+
+        // 1. Myra overlap removed from DEBIT; cross-bank ConnectIPS transfer (147,158 vs 147,150) auto-paired as Self Transfer!
+        val nabilXfer = bundle.transactions.first { it.accountType == AccountType.DEBIT && it.debit == 147_158.0 }
+        val sblXfer = bundle.transactions.first { it.accountType == AccountType.SIDDHARTHA && it.credit == 147_150.0 }
+        assertTrue(DayBookParserAndHygiene.isSelfTransfer(nabilXfer))
+        assertTrue(DayBookParserAndHygiene.isSelfTransfer(sblXfer))
+        assertEquals(0, bundle.transactions.count { it.accountType == AccountType.DEBIT && it.description.contains("HIM PARBAT") })
+
+        // 2. IPO C-ASBA Rs. 1,000 hold auto-detected on Myra's account without flagging a balance gap!
+        assertEquals(1, bundle.detectedIpoHolds.size)
+        val ipoHold = bundle.detectedIpoHolds.first()
+        assertEquals(1_000.0, ipoHold.holdAmount, 0.01)
+        assertEquals(AccountType.MYRA_NABIL, ipoHold.accountType)
+        assertTrue(ipoHold.companyName.contains("HIM PARBAT", ignoreCase = true))
+        assertTrue(ipoHold.isActive)
+        assertFalse(bundle.hygieneReport.balanceAnomalies.any { it.description.contains("HIM PARBAT", ignoreCase = true) })
+
+        // 3. Client Deal Pass-Through (Namaste Travel Pvt Ltd): client pays 70,000 -> 62,000 party + 3,000 office -> 5,000 net margin
+        val clientCreditTx = TransactionRecord(
+            id = "client_in_1",
+            accountType = AccountType.DEBIT,
+            dateIso = "2026-12-15",
+            rawDate = "12/15/2026",
+            description = "Claudio Failoni 3 pax",
+            normalizedDescription = "Claudio Failoni 3 pax",
+            debit = 0.0,
+            credit = 70_000.0,
+            balance = 999.24,
+            category = "Client Pass-Through",
+            settledByTxId = DayBookParserAndHygiene.FLAG_CLIENT_PASS_THROUGH,
+            dealId = "deal_1",
+            dealRole = "CLIENT_RECEIPT"
+        )
+        val openDeal = ClientDealRecord(
+            id = "deal_1",
+            clientName = "Claudio Failoni 3 pax",
+            partyName = "Namaste Travel Pvt Ltd",
+            createdDateIso = "2026-12-15",
+            clientReceived = 70_000.0,
+            expectedPartyPayable = 62_000.0,
+            expectedOfficeShare = 3_000.0,
+            status = "OPEN"
+        )
+
+        val profile = SecretaryProfile(userName = "Siroj", currencySymbol = "Rs.", monthlySpendBudget = 60_000.0)
+        val txnsWithDeal = bundle.transactions + clientCreditTx
+        val snapOpen = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = txnsWithDeal,
+            ssf = SsfSummary(),
+            earnings = emptyList(),
+            hygiene = bundle.hygieneReport,
+            profile = profile,
+            today = LocalDate.of(2026, 12, 21),
+            ipoHolds = bundle.detectedIpoHolds,
+            clientDeals = listOf(openDeal)
+        )
+
+        // Cumulative Liquid Cash = 999.24 (Nabil) + 7,661.71 (Siddhartha) + 236.22 (Myra) = 8,897.17
+        assertEquals(999.24, snapOpen.debitBalance, 0.01)
+        assertEquals(7_661.71, snapOpen.siddharthaBalance, 0.01)
+        assertEquals(236.22, snapOpen.myraNabilBalance, 0.01)
+        assertEquals(8_897.17, snapOpen.cumulativeLiquidBalance, 0.01)
+        assertEquals(1_000.0, snapOpen.ipoActiveHoldTotal, 0.01)
+        assertEquals(65_000.0, snapOpen.clientPayableEscrowTotal, 0.01)
+        assertEquals(5_000.0, snapOpen.clientNetMarginTotal, 0.01)
+        // True Spendable deducts escrow owed to Namaste Travel; Net Worth includes +1,000 IPO Hold - 65,000 Escrow
+        assertEquals(8_897.17 - 65_000.0, snapOpen.trueSpendableCash, 0.01)
+        assertEquals(8_897.17 + 1_000.0 - 65_000.0, snapOpen.netWorthEstimate, 0.01)
+        // Only the 5,000 net margin counts as currentMonthIncome (NOT 70,000 gross pass-through!)
+        assertEquals(5_000.0, snapOpen.currentMonthIncome, 0.01)
+
+        // Link 62,000 Namaste Travel debit + 3,000 office debit -> ZERO personal expense inflation!
+        val namasteDebit = TransactionRecord(
+            id = "namaste_out_1",
+            accountType = AccountType.DEBIT,
+            dateIso = "2026-12-16",
+            rawDate = "12/16/2026",
+            description = "MPAY FPQR NAMASTE TRAVEL PVT. LTD.",
+            normalizedDescription = "MPAY FPQR NAMASTE TRAVEL PVT. LTD.",
+            debit = 62_000.0,
+            credit = 0.0,
+            balance = 999.24,
+            category = "Client Pass-Through",
+            settledByTxId = DayBookParserAndHygiene.FLAG_CLIENT_PASS_THROUGH,
+            dealId = "deal_1",
+            dealRole = "PARTY_PAYMENT"
+        )
+        val settledDeal = openDeal.copy(actualPartyPaid = 62_000.0, actualOfficePaid = 3_000.0, status = "SETTLED")
+        val snapSettled = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = txnsWithDeal + namasteDebit,
+            ssf = SsfSummary(),
+            earnings = emptyList(),
+            hygiene = bundle.hygieneReport,
+            profile = profile,
+            today = LocalDate.of(2026, 12, 21),
+            ipoHolds = listOf(ipoHold.copy(status = "ALLOTTED")),
+            clientDeals = listOf(settledDeal)
+        )
+        assertEquals(0.0, snapSettled.clientPayableEscrowTotal, 0.01)
+        assertEquals(5_000.0, snapSettled.clientNetMarginTotal, 0.01)
+        assertEquals(snapOpen.currentMonthExpense, snapSettled.currentMonthExpense, 0.01)
+        assertEquals(0.0, snapSettled.ipoActiveHoldTotal, 0.01)
+        assertEquals(1_000.0, snapSettled.ipoAllottedPortfolioTotal, 0.01)
+
+        // AdvisorToolBox exposes all multi-bank, IPO hold, and Client Deal balances
+        val toolBox = AdvisorToolBox(snapOpen, profile, txnsWithDeal, LocalDate.of(2026, 12, 21))
+        val bs = json.parseToJsonElement(toolBox.executeTool(AdvisorToolBox.TOOL_GET_BALANCE_SHEET, "{}")).jsonObject
+        assertEquals(7_661.71, bs["siddhartha_bank_balance"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(236.22, bs["myra_nabil_balance"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(8_897.17, bs["cumulative_liquid_balance"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(1_000.0, bs["ipo_active_hold_total"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(65_000.0, bs["client_payable_escrow_total"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(5_000.0, bs["client_net_margin_total"]!!.jsonPrimitive.double, 0.01)
     }
 }

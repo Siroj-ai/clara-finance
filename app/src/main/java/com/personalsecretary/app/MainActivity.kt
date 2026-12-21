@@ -297,6 +297,31 @@ private fun ClaraAtelierAppRoot(
                         onSettleShopCredit = { bankTxId, shopName ->
                             viewModel.settleShopCreditWithBankPayment(bankTxId, shopName)
                         },
+                        onTrackIpoHold = { tx, company, holdAmount ->
+                            viewModel.trackIpoHold(
+                                companyName = company,
+                                holdAmount = holdAmount,
+                                feeAmount = tx.debit,
+                                accountType = tx.accountType,
+                                appliedDateIso = tx.dateIso,
+                                sourceTxFingerprint = tx.fingerprintKey()
+                            )
+                        },
+                        onResolveIpoHold = { holdId, allotted ->
+                            viewModel.resolveIpoHold(holdId, allotted)
+                        },
+                        onCreateClientDeal = { txId, clientName, partyName, partyPayable, officeShare ->
+                            viewModel.createClientDealFromCredit(txId, clientName, partyName, partyPayable, officeShare)
+                        },
+                        onLinkTxToClientDeal = { txId, dealId, role ->
+                            viewModel.linkTransactionToClientDeal(txId, dealId, role)
+                        },
+                        onSettleClientDeal = { dealId ->
+                            viewModel.markClientDealSettled(dealId)
+                        },
+                        onCalibrateBankBalance = { acctType, targetBalance ->
+                            viewModel.calibrateBankBalance(acctType, targetBalance)
+                        },
                         onUpdateSsfPlan = { targetMonths, lumpSum, loanRatePct, savingsRatePct ->
                             viewModel.updateSsfPlanPreferences(
                                 targetMonths = targetMonths,

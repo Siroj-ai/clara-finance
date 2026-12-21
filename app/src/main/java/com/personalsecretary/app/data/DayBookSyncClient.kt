@@ -47,6 +47,15 @@ private data class UpdateTxRequestBody(
     val syncSplits: Boolean = false
 )
 
+@Serializable
+private data class CalibrateBalanceRequestBody(
+    val action: String = "calibrate_balance",
+    val sheetName: String,
+    val date: String,
+    val balance: Double,
+    val description: String = ""
+)
+
 data class AppsScriptWriteReceipt(
     val message: String,
     val balance: Double? = null
@@ -194,6 +203,35 @@ class DayBookSyncClient {
                     throw IllegalStateException("Sheet sync failed (HTTP ${resp.code}).")
                 }
                 parseWriteResponse(text).message
+            }
+        }
+    }
+
+    suspend fun postCalibrateBalanceToAppsScript(
+        rawUrl: String,
+        sheetName: String,
+        dateDisplay: String,
+        targetBalance: Double,
+        description: String = ""
+    ): Result<AppsScriptWriteReceipt> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmed = rawUrl.trim()
+            require(trimmed.startsWith("https://")) { "Configure an Apps Script Web App URL first." }
+            val payload = CalibrateBalanceRequestBody(
+                sheetName = sheetName,
+                date = dateDisplay,
+                balance = targetBalance,
+                description = description
+            )
+            val body = json.encodeToString(payload)
+                .toRequestBody("application/json; charset=utf-8".toMediaType())
+            val req = Request.Builder().url(trimmed).post(body).build()
+            client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful || text.trimStart().startsWith("<")) {
+                    throw IllegalStateException("Balance calibration failed (HTTP ${resp.code}).")
+                }
+                parseWriteResponse(text)
             }
         }
     }

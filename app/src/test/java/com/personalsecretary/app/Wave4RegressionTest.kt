@@ -3,6 +3,7 @@ package com.personalsecretary.app
 import com.personalsecretary.app.ai.DossierContextBudget
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.SYNCED_ACCOUNTS_DELETE_WHERE
+import com.personalsecretary.app.data.clientDealsAndIpoMigrationStatements
 import com.personalsecretary.app.data.fundingSourceMigrationStatements
 import com.personalsecretary.app.data.isHighlightedSpendCategory
 import com.personalsecretary.app.data.legacyMentalCheckinCleanupStatements
@@ -154,6 +155,15 @@ class Wave4RegressionTest {
             settlementMigrationStatements(oldVersion = 7)
         )
         assertTrue(settlementMigrationStatements(oldVersion = 8).isEmpty())
-        assertEquals("account_type IN ('DEBIT', 'CREDIT')", SYNCED_ACCOUNTS_DELETE_WHERE)
+
+        assertEquals(
+            listOf(
+                "ALTER TABLE transactions ADD COLUMN deal_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE transactions ADD COLUMN deal_role TEXT NOT NULL DEFAULT ''"
+            ),
+            clientDealsAndIpoMigrationStatements(oldVersion = 8)
+        )
+        assertTrue(clientDealsAndIpoMigrationStatements(oldVersion = 9).isEmpty())
+        assertEquals("account_type IN ('DEBIT', 'CREDIT', 'SIDDHARTHA', 'MYRA_NABIL')", SYNCED_ACCOUNTS_DELETE_WHERE)
     }
 }

@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Monochrome Clara Atelier monogram inside the 66dp safe zone -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="7.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M64,38 C60.2,34.2 55.2,32.5 50,32.5 C38.5,32.5 30.5,42 30.5,54 C30.5,66 38.5,75.5 50,75.5 C56.8,75.5 62.5,72.4 66.2,67.6" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M47,50 L62,50 M47,58 L57,58" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M71.5,32.5 L73,36.5 L77,38 L73,39.5 L71.5,43.5 L70,39.5 L66,38 L70,36.5 Z" />
+</vector>

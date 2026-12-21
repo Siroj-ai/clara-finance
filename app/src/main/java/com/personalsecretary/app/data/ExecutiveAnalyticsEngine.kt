@@ -1,0 +1,1465 @@
+package com.personalsecretary.app.data
+
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+object ExecutiveAnalyticsEngine {
+
+    private val isoFmt = DateTimeFormatter.ISO_LOCAL_DATE
+
+    fun computeSnapshot(
+        transactions: List<TransactionRecord>,
+        ssf: SsfSummary,
+        earnings: List<EarningEntry>,
+        hygiene: FinancialHygieneReport,
+        profile: SecretaryProfile,
+        today: LocalDate = LocalDate.now()
+    ): ExecutiveSnapshot {
+        val todayIso = today.format(isoFmt)
+        val yesterdayIso = today.minusDays(1).format(isoFmt)
+        val currentMonthKey = todayIso.substring(0, 7)
+
+        val debitTxns = transactions.filter { it.accountType == AccountType.DEBIT }
+        val creditTxns = transactions.filter { it.accountType == AccountType.CREDIT }
+        val otherBankTxns = transactions.filter { it.accountType == AccountType.OTHER_BANK }
+        val wifeCashTxns = transactions.filter { it.accountType == AccountType.WIFE_CASH }
+
+        val debitBalance = debitTxns.lastOrNull()?.balance ?: 0.0
+        val creditBalance = creditTxns.lastOrNull()?.balance ?: 0.0
+        val otherBanksBalance = DayBookParserAndHygiene.round2(otherBankTxns.sumOf { it.credit - it.debit })
+        val earningsTotal = earnings.sumOf { it.amount }
+        val earningsMonthLabel = earnings.firstOrNull()?.monthLabel.orEmpty()
+
+        val netWorth = DayBookParserAndHygiene.round2(
+            debitBalance + creditBalance + otherBanksBalance.coerceAtLeast(0.0) + ssf.netEquity
+        )
+
+        val activeMonthKey = currentMonthKey
+        val active30Start = today.minusDays(29).format(isoFmt)
+
+        val ownBankTxns = debitTxns + otherBankTxns
+        val ownBankNonTransferTxns = ownBankTxns.filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }
+        val allConsumptionTxns = (debitTxns + otherBankTxns + wifeCashTxns)
+            .filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }
+
+        val monthTxns = ownBankNonTransferTxns.filter { it.dateIso.startsWith(activeMonthKey) }
+        val currentMonthIncome = DayBookParserAndHygiene.round2(monthTxns.sumOf { it.credit })
+        val currentMonthExpense = DayBookParserAndHygiene.round2(monthTxns.sumOf { it.debit })
+
+        val otherBanksMonthSpend = DayBookParserAndHygiene.round2(
+            otherBankTxns
+                .filter { it.dateIso.startsWith(activeMonthKey) && !DayBookParserAndHygiene.isSelfTransfer(it) }
+                .sumOf { it.debit }
+        )
+        val wifeCashMonthSpend = DayBookParserAndHygiene.round2(
+            wifeCashTxns.filter { it.dateIso.startsWith(activeMonthKey) }.sumOf { it.debit }
+        )
+        val wifeCash30dSpend = DayBookParserAndHygiene.round2(
+            wifeCashTxns.filter { it.dateIso >= active30Start && it.dateIso != "0000-00-00" }.sumOf { it.debit }
+        )
+        val selfTransfer30d = DayBookParserAndHygiene.round2(
+            ownBankTxns
+                .filter { it.dateIso >= active30Start && it.dateIso != "0000-00-00" && DayBookParserAndHygiene.isSelfTransfer(it) }
+                .sumOf { it.debit }
+        )
+
+        val txns30d = ownBankNonTransferTxns.filter { it.dateIso >= active30Start && it.dateIso != "0000-00-00" }
+        val consumption30d = allConsumptionTxns.filter { it.dateIso >= active30Start && it.dateIso != "0000-00-00" }
+        val last30Income = DayBookParserAndHygiene.round2(txns30d.sumOf { it.credit })
+        val last30Expense = DayBookParserAndHygiene.round2(txns30d.sumOf { it.debit })
+        val consumption30dTotal = DayBookParserAndHygiene.round2(consumption30d.sumOf { it.debit })
+        val dailyBurn30d = DayBookParserAndHygiene.round2(last30Expense / 30.0)
+        val budgetUsedPct = if (profile.monthlySpendBudget > 0.0) {
+            DayBookParserAndHygiene.round2((currentMonthExpense / profile.monthlySpendBudget) * 100.0)
+        } else 0.0
+
+        val catMap = mutableMapOf<String, Pair<Double, Int>>()
+        var tobaccoAlcohol30d = 0.0
+        for (tx in consumption30d) {
+            if (tx.debit <= 0.0) continue
+            for (part in tx.effectiveDebitParts()) {
+                val cat = part.category.ifBlank { "Uncategorized" }
+                val prev = catMap[cat] ?: (0.0 to 0)
+                catMap[cat] = (prev.first + part.amount) to (prev.second + 1)
+                if (isTobaccoOrAlcoholCategory(cat)) {
+                    tobaccoAlcohol30d += part.amount
+                }
+            }
+        }
+        val todaySpend = DayBookParserAndHygiene.round2(
+            transactions
+                .filter { it.dateIso == todayIso && it.debit > 0.0 && !DayBookParserAndHygiene.isSelfTransfer(it) }
+                .sumOf { it.debit }
+        )
+        val yesterdaySpend = DayBookParserAndHygiene.round2(
+            transactions
+                .filter { it.dateIso == yesterdayIso && it.debit > 0.0 && !DayBookParserAndHygiene.isSelfTransfer(it) }
+                .sumOf { it.debit }
+        )
+        val last7Start = today.minusDays(6).format(isoFmt)
+        val tobaccoAlcohol7d = DayBookParserAndHygiene.round2(
+            allConsumptionTxns
+                .filter { it.dateIso >= last7Start && it.dateIso != "0000-00-00" && it.debit > 0.0 }
+                .flatMap { it.effectiveDebitParts() }
+                .filter { isTobaccoOrAlcoholCategory(it.category) }
+                .sumOf { it.amount }
+        )
+        val recent14Start = today.minusDays(13).format(isoFmt)
+        val uncategorizedRecent = debitTxns.filter {
+            it.dateIso >= recent14Start && it.dateIso != "0000-00-00" &&
+                it.category.equals("Uncategorized", ignoreCase = true) &&
+                (it.debit > 0.0 || it.credit > 0.0)
+        }
+        val uncategorizedRecentCount = uncategorizedRecent.size
+        val uncategorizedRecentAmount = DayBookParserAndHygiene.round2(
+            uncategorizedRecent.sumOf { if (it.debit > 0.0) it.debit else it.credit }
+        )
+        val emergencyBuffer = maxOf(profile.monthlySpendBudget, 35000.0)
+        val investableSurplus = DayBookParserAndHygiene.round2(
+            (debitBalance - abs(creditBalance) - emergencyBuffer).coerceAtLeast(0.0)
+        )
+
+        // Daily Expense Analytics & Personalized Daily Coaching (14-day window)
+        val daysInMonth = today.lengthOfMonth().coerceAtLeast(28)
+        val dailyBudgetAllowance = DayBookParserAndHygiene.round2(
+            (profile.monthlySpendBudget / daysInMonth.toDouble()).coerceAtLeast(0.0)
+        )
+        val remainingDaysInMonth = (daysInMonth - today.dayOfMonth + 1).coerceAtLeast(1)
+        val remainingSafeDailyCap = DayBookParserAndHygiene.round2(
+            ((profile.monthlySpendBudget - currentMonthExpense) / remainingDaysInMonth.toDouble()).coerceAtLeast(0.0)
+        )
+        val dailyExpenses14d = buildDailyExpenses14d(
+            transactions = transactions,
+            dailyCap = dailyBudgetAllowance,
+            currency = profile.currencySymbol,
+            today = today
+        )
+        val last7DaysExpenses = dailyExpenses14d.takeLast(7)
+        val activeSpendDays7d = last7DaysExpenses.filter { it.totalSpend > 0.0 }
+        val avgDailySpend7d = if (last7DaysExpenses.isNotEmpty()) {
+            DayBookParserAndHygiene.round2(last7DaysExpenses.sumOf { it.totalSpend } / last7DaysExpenses.size.toDouble())
+        } else 0.0
+        val (dailyHeadline, dailySuggestions) = buildDailyCoaching(
+            dailyExpenses7d = last7DaysExpenses,
+            activeSpendDays7d = activeSpendDays7d,
+            todaySpend = todaySpend,
+            yesterdaySpend = yesterdaySpend,
+            dailyCap = dailyBudgetAllowance,
+            remainingSafeCap = remainingSafeDailyCap,
+            avgDailySpend7d = avgDailySpend7d,
+            tobaccoAlcohol7d = tobaccoAlcohol7d,
+            uncategorizedRecentCount = uncategorizedRecentCount,
+            investableSurplus = investableSurplus,
+            currency = profile.currencySymbol
+        )
+        val topCategories = catMap.entries
+            .sortedByDescending { it.value.first }
+            .map { (cat, pair) ->
+                val share = if (consumption30dTotal > 0.0) (pair.first / consumption30dTotal) * 100.0 else 0.0
+                CategorySpend(
+                    category = cat,
+                    amount = DayBookParserAndHygiene.round2(pair.first),
+                    count = pair.second,
+                    sharePercent = DayBookParserAndHygiene.round2(share)
+                )
+            }
+
+        // All-time category breakdown across Debit Card, Other Banks, and Cash (Wife), excluding Self Transfers
+        val allCatMap = LinkedHashMap<String, Pair<Double, Int>>()
+        var allTimeDebitTotal = 0.0
+        for (tx in allConsumptionTxns) {
+            if (tx.debit > 0.0) {
+                for (part in tx.effectiveDebitParts()) {
+                    allTimeDebitTotal += part.amount
+                    val cat = part.category.ifBlank { "Uncategorized" }
+                    val prev = allCatMap[cat] ?: (0.0 to 0)
+                    allCatMap[cat] = (prev.first + part.amount) to (prev.second + 1)
+                }
+            }
+        }
+        val allTimeCategories = allCatMap.entries
+            .sortedByDescending { it.value.first }
+            .map { (cat, pair) ->
+                val share = if (allTimeDebitTotal > 0.0) (pair.first / allTimeDebitTotal) * 100.0 else 0.0
+                CategorySpend(
+                    category = cat,
+                    amount = DayBookParserAndHygiene.round2(pair.first),
+                    count = pair.second,
+                    sharePercent = DayBookParserAndHygiene.round2(share)
+                )
+            }
+
+        val monthlyFlows = ownBankNonTransferTxns
+            .filter { it.dateIso.length >= 7 && it.dateIso != "0000-00-00" }
+            .groupBy { it.dateIso.substring(0, 7) }
+            .entries
+            .sortedBy { it.key }
+            .takeLast(6)
+            .map { (m, list) ->
+                MonthlyCashFlow(
+                    monthKey = m,
+                    income = DayBookParserAndHygiene.round2(list.sumOf { it.credit }),
+                    expense = DayBookParserAndHygiene.round2(list.sumOf { it.debit })
+                )
+            }
+
+        val recentPositiveNets = monthlyFlows.takeLast(3).map { (it.income - it.expense).coerceAtLeast(0.0) }
+        val avgMonthlyNetEstimate = if (recentPositiveNets.isNotEmpty()) {
+            recentPositiveNets.average()
+        } else {
+            (last30Income - last30Expense).coerceAtLeast(0.0)
+        }
+        val ssfPayoffPlan = SsfLoanPayoffPlanner.buildPlan(
+            ssf = ssf,
+            profile = profile,
+            investableSurplus = investableSurplus,
+            monthlyNetSurplusEstimate = avgMonthlyNetEstimate,
+            tobaccoAlcohol30d = DayBookParserAndHygiene.round2(tobaccoAlcohol30d),
+            today = today
+        )
+
+        val insights = buildInsights(
+            debitBalance = debitBalance,
+            creditBalance = creditBalance,
+            ssf = ssf,
+            currentMonthExpense = currentMonthExpense,
+            last30Expense = last30Expense,
+            tobaccoAlcohol7d = tobaccoAlcohol7d,
+            tobaccoAlcohol30d = DayBookParserAndHygiene.round2(tobaccoAlcohol30d),
+            uncategorizedRecentCount = uncategorizedRecentCount,
+            uncategorizedRecentAmount = uncategorizedRecentAmount,
+            latestUncategorizedSample = uncategorizedRecent.lastOrNull()?.normalizedDescription.orEmpty(),
+            hygiene = hygiene,
+            profile = profile
+        )
+
+        val forecast = CashFlowForecastEngine.computeForecast(
+            transactions = transactions,
+            ssf = ssf,
+            profile = profile,
+            today = today
+        )
+
+        return ExecutiveSnapshot(
+            debitBalance = debitBalance,
+            creditCardBalance = creditBalance,
+            ssfSummary = ssf,
+            ssfPayoffPlan = ssfPayoffPlan,
+            earningsTotal = DayBookParserAndHygiene.round2(earningsTotal),
+            earningsMonthLabel = earningsMonthLabel,
+            netWorthEstimate = netWorth,
+            currentMonthKey = activeMonthKey.ifBlank { currentMonthKey },
+            currentMonthIncome = currentMonthIncome,
+            currentMonthExpense = currentMonthExpense,
+            last30DaysIncome = last30Income,
+            last30DaysExpense = last30Expense,
+            dailyBurnRate30d = dailyBurn30d,
+            dailyBudgetAllowance = dailyBudgetAllowance,
+            remainingSafeDailyCap = remainingSafeDailyCap,
+            avgDailySpend7d = avgDailySpend7d,
+            todaySpend = todaySpend,
+            yesterdaySpend = yesterdaySpend,
+            dailyExpenses14d = dailyExpenses14d,
+            dailyCoachingHeadline = dailyHeadline,
+            dailyCoachingSuggestions = dailySuggestions,
+            budgetUsedPercent = budgetUsedPct,
+            tobaccoAlcohol7d = tobaccoAlcohol7d,
+            tobaccoAlcohol30d = DayBookParserAndHygiene.round2(tobaccoAlcohol30d),
+            uncategorizedRecentCount = uncategorizedRecentCount,
+            uncategorizedRecentAmount = uncategorizedRecentAmount,
+            investableSurplus = investableSurplus,
+            topCategories30d = topCategories,
+            allTimeCategories = allTimeCategories,
+            monthlyCashFlows = monthlyFlows,
+            hygieneReport = hygiene,
+            insights = insights,
+            forecast = forecast,
+            otherBanksBalance = otherBanksBalance,
+            otherBanksMonthSpend = otherBanksMonthSpend,
+            wifeCashMonthSpend = wifeCashMonthSpend,
+            wifeCash30dSpend = wifeCash30dSpend,
+            selfTransfer30d = selfTransfer30d
+        )
+    }
+
+    private fun buildDailyExpenses14d(
+        transactions: List<TransactionRecord>,
+        dailyCap: Double,
+        currency: String,
+        today: LocalDate
+    ): List<DailyExpenseSummary> {
+        val byDate = transactions
+            .filter { it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
+            .groupBy { it.dateIso }
+
+        return (13L downTo 0L).map { offset ->
+            val date = today.minusDays(offset)
+            val dateIso = date.format(isoFmt)
+            val dayLabel = when (offset) {
+                0L -> "Today"
+                1L -> "Yest"
+                else -> date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+            }
+            val dayRows = byDate[dateIso].orEmpty()
+            val debitRows = dayRows.filter { it.debit > 0.0 && !DayBookParserAndHygiene.isSelfTransfer(it) }
+            val totalSpend = DayBookParserAndHygiene.round2(debitRows.sumOf { it.debit })
+            val totalIncome = DayBookParserAndHygiene.round2(
+                dayRows.filterNot { DayBookParserAndHygiene.isSelfTransfer(it) }.sumOf { it.credit }
+            )
+            val dayParts = debitRows.flatMap { it.effectiveDebitParts() }
+            val topCategory = dayParts
+                .groupBy { it.category.ifBlank { "Uncategorized" } }
+                .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
+                ?.key
+                .orEmpty()
+            val tobaccoSpend = DayBookParserAndHygiene.round2(
+                dayParts.filter { isTobaccoOrAlcoholCategory(it.category) }.sumOf { it.amount }
+            )
+            val uncatCount = dayRows.count {
+                it.category.equals("Uncategorized", ignoreCase = true) && (it.debit > 0.0 || it.credit > 0.0)
+            }
+
+            val status = when {
+                totalSpend <= 0.0 -> DailySpendStatus.NO_SPEND
+                dailyCap <= 0.0 -> DailySpendStatus.UNDER_BUDGET
+                totalSpend > dailyCap * 1.25 -> DailySpendStatus.OVER_BUDGET
+                totalSpend > dailyCap * 0.85 -> DailySpendStatus.WATCH
+                else -> DailySpendStatus.UNDER_BUDGET
+            }
+
+            val advice = when {
+                totalSpend <= 0.0 && offset == 0L ->
+                    if (dailyCap > 0.0) {
+                        "No expenses logged today yet — aim to stay under ${formatMoney(currency, dailyCap)} or tap + Log for cash/QR spends."
+                    } else {
+                        "No expenses logged today yet. Tap + Log if you paid via cash or QR."
+                    }
+                totalSpend <= 0.0 ->
+                    "Zero-spend day — strong cash preservation toward your savings buffer."
+                tobaccoSpend > 0.0 -> {
+                    val monthlyProj = DayBookParserAndHygiene.round2(tobaccoSpend * 15.0)
+                    "Included ${formatMoney(currency, tobaccoSpend)} on Tobacco & Alcohol. Skipping habit days frees ~${formatMoney(currency, monthlyProj)}/mo for savings."
+                }
+                status == DailySpendStatus.OVER_BUDGET -> {
+                    val overBy = DayBookParserAndHygiene.round2((totalSpend - dailyCap).coerceAtLeast(0.0))
+                    val driver = if (topCategory.isNotBlank()) " (top driver: $topCategory)" else ""
+                    "Exceeded daily cap by ${formatMoney(currency, overBy)}$driver — balance with a low-spend reset day."
+                }
+                uncatCount > 0 ->
+                    "$uncatCount uncategorized entr${if (uncatCount == 1) "y" else "ies"} on this day — tap below to label what it was for."
+                status == DailySpendStatus.WATCH ->
+                    "Close to your ${formatMoney(currency, dailyCap)} daily cap — pause impulse or discretionary add-ons."
+                else -> {
+                    val saved = DayBookParserAndHygiene.round2((dailyCap - totalSpend).coerceAtLeast(0.0))
+                    if (saved > 0.0) {
+                        "Under daily cap by ${formatMoney(currency, saved)} — disciplined pace."
+                    } else {
+                        "Steady daily spending pace."
+                    }
+                }
+            }
+
+            DailyExpenseSummary(
+                dateIso = dateIso,
+                dayShortLabel = dayLabel,
+                totalSpend = totalSpend,
+                totalIncome = totalIncome,
+                txCount = debitRows.size,
+                topCategory = topCategory,
+                tobaccoAlcoholSpend = tobaccoSpend,
+                uncategorizedCount = uncatCount,
+                status = status,
+                advice = advice,
+                transactions = dayRows.reversed()
+            )
+        }
+    }
+
+    private fun buildDailyCoaching(
+        dailyExpenses7d: List<DailyExpenseSummary>,
+        activeSpendDays7d: List<DailyExpenseSummary>,
+        todaySpend: Double,
+        yesterdaySpend: Double,
+        dailyCap: Double,
+        remainingSafeCap: Double,
+        avgDailySpend7d: Double,
+        tobaccoAlcohol7d: Double,
+        uncategorizedRecentCount: Int,
+        investableSurplus: Double,
+        currency: String
+    ): Pair<String, List<String>> {
+        val suggestions = mutableListOf<String>()
+        val overCapDays = dailyExpenses7d.count { it.status == DailySpendStatus.OVER_BUDGET }
+        val zeroDays = dailyExpenses7d.count { it.status == DailySpendStatus.NO_SPEND }
+        val peakDay = activeSpendDays7d.maxByOrNull { it.totalSpend }
+
+        val headline = when {
+            activeSpendDays7d.isEmpty() ->
+                "No expenses recorded in the last 7 days — sync your Day Book or tap + Log to track daily outflows."
+            dailyCap > 0.0 && todaySpend > dailyCap * 1.2 ->
+                "Today's spend (${formatMoney(currency, todaySpend)}) is above your ${formatMoney(currency, dailyCap)}/day cap — freeze discretionary outlays."
+            dailyCap > 0.0 && avgDailySpend7d > dailyCap * 1.15 ->
+                "7-day pace is ${formatMoney(currency, avgDailySpend7d)}/day vs. your ${formatMoney(currency, dailyCap)}/day target ($overCapDays spike day${if (overCapDays == 1) "" else "s"})."
+            yesterdaySpend > 0.0 && dailyCap > 0.0 && yesterdaySpend <= dailyCap ->
+                "Yesterday (${formatMoney(currency, yesterdaySpend)}) stayed under your ${formatMoney(currency, dailyCap)}/day target — keep the streak going today."
+            else ->
+                "7-day daily average is ${formatMoney(currency, avgDailySpend7d)}/day across ${activeSpendDays7d.size} active spending day${if (activeSpendDays7d.size == 1) "" else "s"}."
+        }
+
+        if (dailyCap > 0.0) {
+            if (remainingSafeCap <= 0.0) {
+                suggestions += "Monthly budget is exhausted — switch to strict essentials-only days until next month's cycle resets."
+            } else if (avgDailySpend7d > dailyCap) {
+                val trimPerDay = DayBookParserAndHygiene.round2(avgDailySpend7d - dailyCap)
+                suggestions += "Trim ~${formatMoney(currency, trimPerDay)}/day (staying under ${formatMoney(currency, remainingSafeCap)}/day for remaining days) to bring your month back on target."
+            } else {
+                val headroomToday = DayBookParserAndHygiene.round2((dailyCap - todaySpend).coerceAtLeast(0.0))
+                suggestions += "Safe spending headroom left for today: ${formatMoney(currency, headroomToday)} (7-day avg ${formatMoney(currency, avgDailySpend7d)}/day)."
+            }
+        }
+
+        if (tobaccoAlcohol7d > 0.0) {
+            val habitDays = dailyExpenses7d.count { it.tobaccoAlcoholSpend > 0.0 }
+            val monthlySavings = DayBookParserAndHygiene.round2((tobaccoAlcohol7d / 7.0) * 30.0 * 0.5)
+            suggestions += "Tobacco & Alcohol showed up on $habitDays of the last 7 days (${formatMoney(currency, tobaccoAlcohol7d)}). Cutting in half saves ~${formatMoney(currency, monthlySavings)}/month."
+        }
+
+        if (peakDay != null && dailyCap > 0.0 && peakDay.totalSpend > dailyCap * 1.25) {
+            val topCat = peakDay.topCategory.ifBlank { "Uncategorized" }
+            suggestions += "Biggest spike this week was ${peakDay.dateIso} (${formatMoney(currency, peakDay.totalSpend)}, led by $topCat) — review if it was one-off or recurring."
+        }
+
+        if (uncategorizedRecentCount > 0) {
+            suggestions += "$uncategorizedRecentCount recent entries are still Uncategorized — tap any gold row to label it so daily suggestions get sharper."
+        } else if (zeroDays >= 2 && investableSurplus >= 2000.0) {
+            suggestions += "$zeroDays zero-spend days in the past week! You have ${formatMoney(currency, investableSurplus)} in surplus cash above your monthly buffer."
+        }
+
+        return headline to suggestions.take(4)
+    }
+
+    private fun buildInsights(
+        debitBalance: Double,
+        creditBalance: Double,
+        ssf: SsfSummary,
+        currentMonthExpense: Double,
+        last30Expense: Double,
+        tobaccoAlcohol7d: Double,
+        tobaccoAlcohol30d: Double,
+        uncategorizedRecentCount: Int,
+        uncategorizedRecentAmount: Double,
+        latestUncategorizedSample: String,
+        hygiene: FinancialHygieneReport,
+        profile: SecretaryProfile
+    ): List<ExecutiveInsight> {
+        val cur = profile.currencySymbol
+        val list = mutableListOf<ExecutiveInsight>()
+
+        if (hygiene.duplicatesRemoved > 0) {
+            list += ExecutiveInsight(
+                id = "hygiene_dups",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.INFO,
+                title = "${hygiene.duplicatesRemoved} Duplicate Sheet Rows Filtered",
+                detail = "Your Day Book contained ${hygiene.rawDebitRows} raw rows; Clara isolated ${hygiene.uniqueDebitRows} unique transactions for accurate reporting.",
+                recommendation = "Deduplicate the source Google Sheet so formulas and charts stay accurate."
+            )
+        }
+
+        if (hygiene.balanceAnomalies.isNotEmpty()) {
+            val latest = hygiene.balanceAnomalies.last()
+            list += ExecutiveInsight(
+                id = "balance_gap",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.CAUTION,
+                title = "Missing Entry Detected (${latest.dateIso})",
+                detail = "Running balance shifted by ${formatSignedMoney(cur, latest.difference)} near '${latest.description}' (expected ${formatMoney(cur, latest.expectedBalance)}, recorded ${formatMoney(cur, latest.actualBalance)}).",
+                recommendation = "Check your bank statement for ${latest.dateIso} to log the missing credit/debit."
+            )
+        }
+
+        if (profile.monthlySpendBudget > 0 && currentMonthExpense > 0) {
+            val pct = (currentMonthExpense / profile.monthlySpendBudget * 100.0).roundToInt()
+            if (pct >= 85) {
+                list += ExecutiveInsight(
+                    id = "budget_pace",
+                    domain = InsightDomain.FINANCIAL,
+                    severity = InsightSeverity.CAUTION,
+                    title = "Monthly Budget at $pct%",
+                    detail = "Spending for the active month is ${formatMoney(cur, currentMonthExpense)} against your ${formatMoney(cur, profile.monthlySpendBudget)} cap.",
+                    recommendation = "Freeze non-essential discretionary expenses for the next 5 days."
+                )
+            } else {
+                list += ExecutiveInsight(
+                    id = "budget_healthy",
+                    domain = InsightDomain.FINANCIAL,
+                    severity = InsightSeverity.POSITIVE,
+                    title = "Budget Discipline On Track ($pct%)",
+                    detail = "Active month spend is ${formatMoney(cur, currentMonthExpense)} vs. ${formatMoney(cur, profile.monthlySpendBudget)} target with ${formatMoney(cur, debitBalance)} liquid cash.",
+                    recommendation = "Keep daily discretionary outflow under ${formatMoney(cur, (profile.monthlySpendBudget - currentMonthExpense).coerceAtLeast(0.0) / 10.0)}."
+                )
+            }
+        }
+
+        if (tobaccoAlcohol7d >= 200.0 || tobaccoAlcohol30d >= 1200.0) {
+            val pctStr = if (last30Expense > 0) {
+                " (${String.format(Locale.US, "%.1f", (tobaccoAlcohol30d / last30Expense) * 100.0)}% of 30d outflow)"
+            } else ""
+            val annualSavings = DayBookParserAndHygiene.round2(maxOf(tobaccoAlcohol30d, tobaccoAlcohol7d * 4.0) * 0.4 * 12.0)
+            list += ExecutiveInsight(
+                id = "habit_spend",
+                domain = InsightDomain.HABITS,
+                severity = InsightSeverity.CAUTION,
+                title = "Tobacco & Alcohol Alert: ${formatMoney(cur, tobaccoAlcohol30d)} (30d)",
+                detail = "Spent ${formatMoney(cur, tobaccoAlcohol7d)} in the last 7 days and ${formatMoney(cur, tobaccoAlcohol30d)} over 30 days$pctStr.",
+                recommendation = "Trimming this by 40% redirects ~${formatMoney(cur, annualSavings)}/year into savings or debt payoff."
+            )
+        }
+
+        if (uncategorizedRecentCount > 0) {
+            val sampleHint = latestUncategorizedSample.takeIf { it.isNotBlank() }?.let { " (e.g. '$it')" }.orEmpty()
+            list += ExecutiveInsight(
+                id = "uncategorized_clarify",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.INFO,
+                title = "$uncategorizedRecentCount Uncategorized Recent Entr${if (uncategorizedRecentCount == 1) "y" else "ies"} (${formatMoney(cur, uncategorizedRecentAmount)})",
+                detail = "Some recent entries$sampleHint lack clear descriptions or categories, which limits exact spending advice.",
+                recommendation = "Open Finances -> Other / Uncat. and tap any entry to label what it was for."
+            )
+        }
+
+        if (ssf.refundableAmount > 0 && ssf.totalDueAmount > 0) {
+            list += ExecutiveInsight(
+                id = "ssf_position",
+                domain = InsightDomain.FINANCIAL,
+                severity = InsightSeverity.POSITIVE,
+                title = "SSF Net Equity: ${formatMoney(cur, ssf.netEquity)}",
+                detail = "Savings (${formatMoney(cur, ssf.refundableAmount)}) exceed Special Loan due (${formatMoney(cur, ssf.totalDueAmount)}), and accrued interest beats loan interest by ${formatMoney(cur, ssf.interestSpread)}.",
+                recommendation = if (ssf.refErrorDetected) "Note: Sheet cell K3 has #REF!; calculated accurately here." else "Maintain regular SSF contributions while servicing Credit Card balance (${formatMoney(cur, abs(creditBalance))})."
+            )
+        }
+
+        return list.take(6)
+    }
+
+    fun buildGemmaDossier(
+        snapshot: ExecutiveSnapshot,
+        profile: SecretaryProfile,
+        recentTransactions: List<TransactionRecord>,
+        userQuery: String = "",
+        recentContextHint: String = "",
+        today: LocalDate = LocalDate.now()
+    ): String {
+        val c = profile.currencySymbol
+        val todayIso = today.format(isoFmt)
+        val yesterdayDate = today.minusDays(1)
+        val yesterdayIso = yesterdayDate.format(isoFmt)
+        val sb = StringBuilder()
+        sb.appendLine("=== CLIENT FINANCIAL DOSSIER (LIVE VERIFIED METRICS) ===")
+        sb.appendLine("Client: ${profile.userName} | Currency: $c | Today: $todayIso (${today.dayOfWeek}) | Yesterday: $yesterdayIso (${yesterdayDate.dayOfWeek}) | Active Month: ${snapshot.currentMonthKey}")
+        sb.appendLine("Authoritative Target: Monthly Spend Budget = ${formatMoney(c, profile.monthlySpendBudget)}")
+        sb.appendLine("Financial Priorities: ${profile.financialGoals}")
+        if (profile.customDossierNotes.isNotBlank()) {
+            sb.appendLine("Client Notes: ${profile.customDossierNotes}")
+        }
+        sb.appendLine()
+        sb.appendLine("[1. FINANCIAL HEALTH - DAY BOOK (DEDUPLICATED)]")
+        if (userQuery.isNotBlank()) {
+            LedgerQueryEngine.tryAnswerQuery(userQuery, recentTransactions, c, today)?.let { lq ->
+                sb.appendLine(
+                    "- EXACT LEDGER QUERY MATCH (${lq.subjectLabel} · ${lq.periodLabel}): Total ${formatMoney(c, lq.totalAmount)} across ${lq.entryCount} entries" +
+                        (lq.coverageNote?.let { " | $it" }.orEmpty())
+                )
+            }
+        }
+        sb.appendLine("- Liquid Debit Balance: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus (after CC & monthly buffer): ${formatMoney(c, snapshot.investableSurplus)}")
+        if (snapshot.otherBanksBalance != 0.0 || snapshot.otherBanksMonthSpend > 0.0) {
+            sb.appendLine("- Other Banks & Wallets: Net Tracked Balance ${formatMoney(c, snapshot.otherBanksBalance)} | Month Spend ${formatMoney(c, snapshot.otherBanksMonthSpend)}")
+        }
+        if (snapshot.wifeCashMonthSpend > 0.0 || snapshot.wifeCash30dSpend > 0.0) {
+            sb.appendLine("- Cash (Wife — non-repayable pocket cash for commute/cigarettes; tracked in habits & categories without reducing primary Debit Card balance): Month ${formatMoney(c, snapshot.wifeCashMonthSpend)} | 30d ${formatMoney(c, snapshot.wifeCash30dSpend)}")
+        }
+        if (snapshot.selfTransfer30d > 0.0) {
+            sb.appendLine("- Self Transfers Excluded from Spending (30d): ${formatMoney(c, snapshot.selfTransfer30d)}")
+        }
+        if (snapshot.ssfSummary.refundableAmount > 0) {
+            val ssf = snapshot.ssfSummary
+            sb.appendLine(
+                "- SSF Savings (${ssf.contributedMonths} months): Refundable ${formatMoney(c, ssf.refundableAmount)} " +
+                    "(Pension ${formatMoney(c, ssf.pensionAmount)} + Retirement ${formatMoney(c, ssf.retirementAmount)} + Return ${formatMoney(c, ssf.interestAmount)}) | " +
+                    "FY Accrued Interest ${formatMoney(c, ssf.accruedInterest)}"
+            )
+            sb.appendLine(
+                "- SSF Special Loan (Applied Period: ${ssf.loanAppliedPeriod}): Due Principal ${formatMoney(c, ssf.duePrincipal)} + " +
+                    "Account Interest ${formatMoney(c, ssf.accountInterest)} = Total Due ${formatMoney(c, ssf.totalDueAmount)} | " +
+                    "Net Equity ${formatMoney(c, ssf.netEquity)} (w/ Accrued: ${formatMoney(c, ssf.netEquityWithAccrued)}) | " +
+                    "Interest Spread: ${formatSignedMoney(c, ssf.interestSpread)}"
+            )
+            snapshot.ssfPayoffPlan?.let { plan ->
+                val scSummary = plan.scenarios.joinToString(" | ") {
+                    "${it.label}: ${formatMoney(c, it.monthlyPayment)}/mo"
+                }
+                sb.appendLine(
+                    "- SSF Loan Payoff Plan (${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% loan vs ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% savings · Daily interest ${formatMoney(c, plan.dailyInterestNow)}/d · Ashad End ${plan.nextAshadEndIso} [${plan.daysToAshadEnd}d], FY interest due ${formatMoney(c, plan.projectedInterestByAshadEnd)}): " +
+                        "Target ${plan.selectedScenario.months}m = ${formatMoney(c, plan.selectedScenario.monthlyPayment)}/mo (clears ${plan.selectedScenario.payoffDateLabel}) | Options: $scSummary"
+                )
+                if (isSsfLoanQuery(userQuery, recentContextHint, snapshot)) {
+                    SsfLoanPayoffPlanner.parseCustomQuery(userQuery)?.let { req ->
+                        val capacity = (snapshot.last30DaysIncome - snapshot.last30DaysExpense).coerceAtLeast(0.0)
+                        val custom = SsfLoanPayoffPlanner.evaluateCustomRequest(
+                            plan = plan,
+                            request = req,
+                            currency = c,
+                            monthlyCapacity = capacity,
+                            today = today
+                        )
+                        sb.appendLine(
+                            "- CLIENT REQUESTED CUSTOM SSF PLAN (${custom.durationLabel}): Monthly ${formatMoney(c, custom.monthlyPayment)}/mo | Clears ${custom.payoffDateLabel} | Future Interest ${formatMoney(c, custom.totalFutureInterest)} | Total Outlay ${formatMoney(c, custom.totalCashOutlay)} | Affordability: ${custom.affordabilityLabel} | ${custom.note}"
+                        )
+                    }
+                }
+            }
+        }
+        if (snapshot.earningsTotal > 0) {
+            sb.appendLine("- Extra Earnings (${snapshot.earningsMonthLabel}): ${formatMoney(c, snapshot.earningsTotal)}")
+        }
+        sb.appendLine("- Active Month (${snapshot.currentMonthKey}): Income ${formatMoney(c, snapshot.currentMonthIncome)}, Expense ${formatMoney(c, snapshot.currentMonthExpense)} (${snapshot.budgetUsedPercent}% of ${formatMoney(c, profile.monthlySpendBudget)} budget)")
+        sb.appendLine("- Rolling 30-Day: Income ${formatMoney(c, snapshot.last30DaysIncome)}, Expense ${formatMoney(c, snapshot.last30DaysExpense)}, Daily Burn ${formatMoney(c, snapshot.dailyBurnRate30d)}/day")
+        sb.appendLine("- Daily Cap: ${formatMoney(c, snapshot.dailyBudgetAllowance)}/day | 7d Avg: ${formatMoney(c, snapshot.avgDailySpend7d)}/day | Coach: ${snapshot.dailyCoachingHeadline}")
+        if (snapshot.tobaccoAlcohol7d > 0 || snapshot.tobaccoAlcohol30d > 0) {
+            sb.appendLine("- Tobacco & Alcohol: 7d ${formatMoney(c, snapshot.tobaccoAlcohol7d)} | 30d ${formatMoney(c, snapshot.tobaccoAlcohol30d)}")
+        }
+        if (snapshot.topCategories30d.isNotEmpty()) {
+            val cats = snapshot.topCategories30d.joinToString("; ") {
+                "${it.category}: ${formatMoney(c, it.amount)} (${it.sharePercent}%)"
+            }
+            sb.appendLine("- Top Spend Categories (30d): $cats")
+        }
+        if (snapshot.hygieneReport.duplicatesRemoved > 0 || snapshot.hygieneReport.balanceAnomalies.isNotEmpty() || snapshot.uncategorizedRecentCount > 0) {
+            sb.appendLine("- Data Hygiene: ${snapshot.hygieneReport.duplicatesRemoved} duplicate rows filtered; ${snapshot.hygieneReport.balanceAnomalies.size} balance gaps flagged; ${snapshot.uncategorizedRecentCount} recent uncategorized entries (${formatMoney(c, snapshot.uncategorizedRecentAmount)}).")
+        }
+
+        // Chronological daily spending breakdown (fixes old Credit Card tail bug!)
+        val chronologicalDesc = recentTransactions
+            .withIndex()
+            .filter { it.value.dateIso != "0000-00-00" }
+            .sortedWith(compareByDescending<IndexedValue<TransactionRecord>> { it.value.dateIso }.thenByDescending { it.index })
+            .map { it.value }
+
+        val todayTxns = chronologicalDesc.filter { it.dateIso == todayIso && it.debit > 0.0 }
+        val yesterdayTxns = chronologicalDesc.filter { it.dateIso == yesterdayIso && it.debit > 0.0 }
+        sb.appendLine("- Today ($todayIso) Spending: ${formatMoney(c, snapshot.todaySpend)} (${todayTxns.size} txns)${if (todayTxns.isEmpty()) " — none synced yet" else ""}")
+        todayTxns.forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
+        sb.appendLine("- Yesterday ($yesterdayIso) Spending: ${formatMoney(c, snapshot.yesterdaySpend)} (${yesterdayTxns.size} txns)")
+        yesterdayTxns.forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
+
+        val last7DaysSummary = (0L..6L).mapNotNull { offset ->
+            val dIso = today.minusDays(offset).format(isoFmt)
+            val dayTxns = chronologicalDesc.filter { it.dateIso == dIso && it.accountType == AccountType.DEBIT }
+            if (dayTxns.isEmpty()) null else {
+                val spend = DayBookParserAndHygiene.round2(dayTxns.sumOf { it.debit })
+                val inc = DayBookParserAndHygiene.round2(dayTxns.sumOf { it.credit })
+                val incStr = if (inc > 0) "/+${inc.toInt()}" else ""
+                "${dIso.takeLast(5)}:${spend.toInt()}$incStr"
+            }
+        }
+        if (last7DaysSummary.isNotEmpty()) {
+            sb.appendLine("- Last 7d Daily Debit/Credit ($c): ${last7DaysSummary.joinToString(" | ")}")
+        }
+
+        val printedIds = (todayTxns + yesterdayTxns).map { it.id }.toMutableSet()
+        val recentEarlier = chronologicalDesc.filter { it.id !in printedIds }.take(10)
+        if (recentEarlier.isNotEmpty()) {
+            sb.appendLine("- Prior Recent Transactions (Newest First):")
+            recentEarlier.forEach { tx ->
+                printedIds += tx.id
+                sb.appendLine(formatDossierTxnLine(tx, c))
+            }
+        }
+
+        // Uncategorized entries needing user clarification (exclude already printed)
+        val recent14Start = today.minusDays(13).format(isoFmt)
+        val uncatRecent = chronologicalDesc
+            .filter { it.id !in printedIds && it.dateIso >= recent14Start && it.category.equals("Uncategorized", ignoreCase = true) }
+            .take(3)
+        if (uncatRecent.isNotEmpty()) {
+            sb.appendLine("- Uncategorized Entries to Clarify:")
+            uncatRecent.forEach { tx ->
+                printedIds += tx.id
+                sb.appendLine(formatDossierTxnLine(tx, c))
+            }
+        }
+
+        // Query-aware lookup across the full ledger so specific date/merchant/category questions always get exact rows
+        val matched = findQueryMatchedTransactions(chronologicalDesc, userQuery, alreadyIncluded = printedIds).take(6)
+        if (matched.isNotEmpty()) {
+            sb.appendLine("- Query-Matched Historical Entries:")
+            matched.forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
+        }
+        if (snapshot.insights.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("[2. KEY FINANCIAL ALERTS]")
+            snapshot.insights.take(4).forEach { sb.appendLine("- ${it.title}: ${it.detail.take(120)}") }
+        }
+        return sb.toString()
+    }
+
+    private fun formatDossierTxnLine(tx: TransactionRecord, currency: String): String {
+        val kind = if (tx.debit > 0) "-${formatMoney(currency, tx.debit)}" else "+${formatMoney(currency, tx.credit)}"
+        val acct = when (tx.accountType) {
+            AccountType.DEBIT -> ""
+            AccountType.CREDIT -> "[CC] "
+            AccountType.OTHER_BANK -> "[${tx.accountType.displayLabel(tx.fundingSource)}] "
+            AccountType.WIFE_CASH -> "[Cash·Wife] "
+        }
+        return "  * ${tx.dateIso} | $acct${tx.normalizedDescription.ifBlank { "(blank)" }.take(34)} | $kind | ${tx.category}"
+    }
+
+    private fun findQueryMatchedTransactions(
+        chronologicalDesc: List<TransactionRecord>,
+        userQuery: String,
+        alreadyIncluded: Set<String>
+    ): List<TransactionRecord> {
+        val q = userQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) return emptyList()
+        val stopWords = setOf(
+            "what", "when", "where", "how", "much", "did", "spend", "spent", "spending", "expense",
+            "expenses", "today", "yesterday", "week", "month", "last", "about", "check", "show",
+            "tell", "give", "please", "with", "from", "have", "that", "this", "your", "mine"
+        )
+        val tokens = Regex("[a-z0-9\\-]{3,}").findAll(q).map { it.value }.filterNot { it in stopWords }.toList()
+        if (tokens.isEmpty()) return emptyList()
+        return chronologicalDesc
+            .filter { tx ->
+                tx.id !in alreadyIncluded && tokens.any { tok ->
+                    tx.dateIso.contains(tok, ignoreCase = true) ||
+                        tx.normalizedDescription.contains(tok, ignoreCase = true) ||
+                        tx.description.contains(tok, ignoreCase = true) ||
+                        tx.category.contains(tok, ignoreCase = true)
+                }
+            }
+            .take(12)
+    }
+
+    fun buildDeterministicBriefing(snapshot: ExecutiveSnapshot, profile: SecretaryProfile): String {
+        val c = profile.currencySymbol
+        val sb = StringBuilder()
+        sb.appendLine("Financial Briefing for ${profile.userName}")
+        sb.appendLine()
+        sb.appendLine("1. Financial Position")
+        if (snapshot.hygieneReport.uniqueDebitRows > 0) {
+            sb.appendLine("• Liquid balance stands at ${formatMoney(c, snapshot.debitBalance)}, with Credit Card at ${formatMoney(c, snapshot.creditCardBalance)} and SSF net equity at ${formatMoney(c, snapshot.ssfSummary.netEquity)}.")
+            sb.appendLine("• Active month (${snapshot.currentMonthKey}): ${formatMoney(c, snapshot.currentMonthExpense)} spent vs. ${formatMoney(c, snapshot.currentMonthIncome)} received (${snapshot.budgetUsedPercent}% of your ${formatMoney(c, profile.monthlySpendBudget)} budget; 30d burn ${formatMoney(c, snapshot.dailyBurnRate30d)}/day).")
+            snapshot.topCategories30d.firstOrNull()?.let { top ->
+                sb.appendLine("• Top 30-day category: ${top.category} at ${formatMoney(c, top.amount)} (${top.sharePercent}%).")
+            }
+        } else {
+            sb.appendLine("• Day Book is not synced yet. Connect your Apps Script URL or import a CSV/TSV/JSON file in Studio to activate live financial auditing.")
+        }
+        sb.appendLine()
+        sb.appendLine("2. Daily Spending & Budget Pace")
+        sb.appendLine("• Today: ${formatMoney(c, snapshot.todaySpend)} | Yesterday: ${formatMoney(c, snapshot.yesterdaySpend)} | Daily Cap: ${formatMoney(c, snapshot.dailyBudgetAllowance)}/day (7-day avg ${formatMoney(c, snapshot.avgDailySpend7d)}/day).")
+        if (snapshot.dailyCoachingHeadline.isNotBlank()) {
+            sb.appendLine("• ${snapshot.dailyCoachingHeadline}")
+        }
+        if (snapshot.insights.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("3. Priority Actions")
+            snapshot.insights.take(3).forEachIndexed { idx, ins ->
+                sb.appendLine("${idx + 1}) ${ins.title} — ${ins.recommendation}")
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    fun isSsfLoanQuery(
+        userQuery: String,
+        recentContextHint: String = "",
+        snapshot: ExecutiveSnapshot = ExecutiveSnapshot()
+    ): Boolean {
+        val q = LedgerQueryEngine.stripExclusionClauses(userQuery).lowercase(Locale.US)
+        val directKeywords = listOf(
+            "ssf", "loan", "payoff", "pay off", "ashad", "sapati",
+            "emi", "installment", "repay", "repayment", "amortiz", "lump sum", "lump-sum"
+        )
+        if (directKeywords.any { q.contains(it) }) return true
+
+        val hasCustomHorizon = SsfLoanPayoffPlanner.parseCustomQuery(userQuery) != null
+        if (hasCustomHorizon && snapshot.ssfPayoffPlan != null) {
+            val nonSsfOverride = listOf("spend", "spent", "expense").any { q.contains(it) }
+            if (!nonSsfOverride) {
+                val ctx = recentContextHint.lowercase(Locale.US)
+                val contextIsSsf = listOf("ssf", "loan", "payoff", "ashad", "sapati").any { ctx.contains(it) }
+                val querySoundsLikePayoff = listOf("plan", "clear", "monthly", "per month", "/mo").any { q.contains(it) }
+                if (contextIsSsf || querySoundsLikePayoff) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Produces a 100% deterministic, exact-figures summary directly from SQLite/live data
+     * to display above Gemma 4's qualitative advice so financial amounts & dates are never garbled.
+     */
+    fun buildVerifiedFactsBlock(
+        userQuery: String,
+        snapshot: ExecutiveSnapshot,
+        profile: SecretaryProfile,
+        transactions: List<TransactionRecord>,
+        recentContextHint: String = "",
+        today: LocalDate = LocalDate.now()
+    ): String {
+        val q = userQuery.lowercase(Locale.US)
+        val c = profile.currencySymbol
+        val ledgerQuery = LedgerQueryEngine.tryAnswerQuery(userQuery, transactions, c, today)
+        if (ledgerQuery != null) {
+            return if (ledgerQuery.exactOnlyMode) ledgerQuery.conciseAnswer else ledgerQuery.verifiedDetailsBlock
+        }
+
+        val matchesSpecificDomain = isSsfLoanQuery(userQuery, recentContextHint, snapshot) || listOf(
+            "daily expense", "daily spend", "day by day", "daily plan",
+            "yesterday", "today's spend", "spent today", "spend today",
+            "leak", "category", "spend", "budget", "alcohol", "cigar", "tobacco",
+            "ssf", "credit", "loan", "payoff", "ashad", "sapati", "net worth", "balance"
+        ).any { q.contains(it) }
+
+        if (matchesSpecificDomain) {
+            return buildDeterministicReply(
+                userQuery = userQuery,
+                snapshot = snapshot,
+                profile = profile,
+                transactions = transactions,
+                recentContextHint = recentContextHint,
+                today = today
+            )
+        }
+
+        // General financial question: show compact exact key figures
+        return buildString {
+            appendLine("• Liquid Debit: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus: ${formatMoney(c, snapshot.investableSurplus)}")
+            appendLine("• Today (${today.format(isoFmt)}): ${formatMoney(c, snapshot.todaySpend)} | Yesterday: ${formatMoney(c, snapshot.yesterdaySpend)} | Daily Cap: ${formatMoney(c, snapshot.dailyBudgetAllowance)}/d")
+            append("• Active Month (${snapshot.currentMonthKey}): ${formatMoney(c, snapshot.currentMonthExpense)} spent (${snapshot.budgetUsedPercent.toInt()}% of ${formatMoney(c, profile.monthlySpendBudget)})")
+            if (snapshot.ssfSummary.refundableAmount > 0.0) {
+                appendLine()
+                append("• SSF Net Equity: ${formatMoney(c, snapshot.ssfSummary.netEquity)} (Saved ${formatMoney(c, snapshot.ssfSummary.refundableAmount)} − Loan ${formatMoney(c, snapshot.ssfSummary.totalDueAmount)})")
+            }
+        }.trim()
+    }
+
+    private fun isTobaccoOrAlcoholCategory(category: String): Boolean =
+        category.contains("Tobacco", ignoreCase = true) ||
+            category.contains("Alcohol", ignoreCase = true) ||
+            category.contains("Cigarette", ignoreCase = true)
+
+    data class GemmaGroundingAudit(
+        val sanitizedText: String,
+        val unverifiedCurrencyCount: Int,
+        val hasCorruptedNumericToken: Boolean,
+        val hasImpossibleEntryCount: Boolean
+    ) {
+        val hasIntegrityFailure: Boolean
+            get() = unverifiedCurrencyCount > 0 || hasCorruptedNumericToken || hasImpossibleEntryCount
+    }
+
+    /**
+     * Repairs quantized GPU FP16 digit-token stutters (e.g. "Rs. 1,7300.00" -> "Rs. 1,730.00",
+     * "Rs.1,1666.7" -> "Rs. 1,166.67", "2026-1111-25" -> "2026-11-25", "Rs. 0.000.00" -> "Rs. 0.00")
+     * using reference-grounded amount snapping, structural grammar fixes, and optional strict
+     * grounding that blocks any fabricated or merged configured-currency figure absent from the dossier.
+     */
+    fun sanitizeGemmaNumericGlitches(
+        raw: String,
+        referenceText: String = "",
+        strictReferenceGrounding: Boolean = false,
+        isStreamingPartial: Boolean = false,
+        currencySymbol: String = "Rs.",
+        hasVerifiedHeaderAbove: Boolean = true
+    ): String = auditAndSanitizeGemmaOutput(
+        raw = raw,
+        referenceText = referenceText,
+        strictReferenceGrounding = strictReferenceGrounding,
+        isStreamingPartial = isStreamingPartial,
+        currencySymbol = currencySymbol,
+        hasVerifiedHeaderAbove = hasVerifiedHeaderAbove
+    ).sanitizedText
+
+    fun auditAndSanitizeGemmaOutput(
+        raw: String,
+        referenceText: String = "",
+        strictReferenceGrounding: Boolean = false,
+        isStreamingPartial: Boolean = false,
+        currencySymbol: String = "Rs.",
+        hasVerifiedHeaderAbove: Boolean = true,
+        maxPlausibleEntryCount: Int = 0
+    ): GemmaGroundingAudit {
+        if (raw.isBlank()) {
+            return GemmaGroundingAudit(
+                sanitizedText = raw,
+                unverifiedCurrencyCount = 0,
+                hasCorruptedNumericToken = false,
+                hasImpossibleEntryCount = false
+            )
+        }
+        var out = raw
+        var unverifiedCount = 0
+
+        // 0. Strip redundant echoed "Verified Figures" header/preamble if Gemma mimics prior turn format
+        if (strictReferenceGrounding) {
+            val echoedHeader = Regex(
+                "^\\s*(?:\\*\\*)?Verified\\s+Figures(?:\\*\\*)?\\s*\\n[\\s\\S]*?(?=\\n\\s*(?:\\*\\*)?(?:Executive\\s+Summary|Bottom\\s+Line|Clara's\\s+Advice|Key\\s+Takeaways|Next\\s+Actions|Summary|Takeaways)(?:\\*\\*)?\\b)",
+                RegexOption.IGNORE_CASE
+            )
+            out = out.replace(echoedHeader, "").trimStart()
+        }
+
+        // 1. Fix stuttered/dropped-digit ISO dates & years (e.g. "since203-7-18" -> "since 2023-07-18",
+        //    "2026-1111-25" -> "2026-11-25", "202026" -> "2026", "12026" -> "2026")
+        out = out.replace(Regex("\\b202026\\b"), "2026")
+        out = out.replace(Regex("\\b\\d(202[0-9])\\b"), "$1")
+        out = out.replace(Regex("\\b(20\\d{2})-111+-(0?\\d|[12]\\d|3[01])\\b"), "$1-11-$2")
+        out = out.replace(Regex("\\b(20\\d{2})-122+-(0?\\d|[12]\\d|3[01])\\b"), "$1-12-$2")
+        out = out.replace(Regex("\\b(20\\d{2})-00+(\\d)-(0?\\d|[12]\\d|3[01])\\b"), "$1-0$2-$3")
+
+        val isoDateRegex = Regex("\\b(20\\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])\\b")
+        val knownIsoDates = if (referenceText.isNotBlank()) {
+            isoDateRegex.findAll(referenceText).map { it.value }.distinct().toList()
+        } else {
+            emptyList()
+        }
+        // Repair glued/dropped-digit/unpadded dates like "since203-7-18", "203-07-18", "2023-7-18"
+        val looseDateRegex = Regex("([A-Za-z]+)?(\\d{2,6})-(\\d{1,4})-(\\d{1,3})\\b")
+        out = looseDateRegex.replace(out) { m ->
+            val wordPrefix = m.groupValues[1]
+            val yRaw = m.groupValues[2]
+            val mRaw = m.groupValues[3]
+            val dRaw = m.groupValues[4]
+            val sepPrefix = if (wordPrefix.isNotEmpty()) "$wordPrefix " else ""
+
+            val exactCandidate = "$yRaw-$mRaw-$dRaw"
+            if (exactCandidate in knownIsoDates) {
+                return@replace "$sepPrefix$exactCandidate"
+            }
+
+            // Normalize month & day (collapse stuttered digits like 111 -> 11, 007 -> 07, pad 7 -> 07)
+            val mNormInt = collapseDatePartToInt(mRaw, 1, 12)
+            val dNormInt = collapseDatePartToInt(dRaw, 1, 31)
+            if (mNormInt != null && dNormInt != null) {
+                val mPad = String.format(Locale.US, "%02d", mNormInt)
+                val dPad = String.format(Locale.US, "%02d", dNormInt)
+                // First try exact (MM, dd) + year subsequence match against knownIsoDates in referenceText
+                val snapped = knownIsoDates.firstOrNull { known ->
+                    val ky = known.substring(0, 4)
+                    val km = known.substring(5, 7)
+                    val kd = known.substring(8, 10)
+                    km == mPad && kd == dPad && (
+                        ky == yRaw ||
+                            isSubsequence(yRaw, ky) ||
+                            isSubsequence(ky, yRaw) ||
+                            levenshteinSmall(yRaw, ky) <= 1
+                        )
+                }
+                if (snapped != null) {
+                    return@replace "$sepPrefix$snapped"
+                }
+                // Structural repair when year is already valid 20xx or unambiguous 3-digit "20X" (e.g. 203 -> 2023)
+                val fixedYear = when {
+                    yRaw.length == 4 && yRaw.startsWith("20") -> yRaw
+                    yRaw.length == 3 && yRaw.startsWith("20") -> "202${yRaw[2]}"
+                    else -> null
+                }
+                if (fixedYear != null) {
+                    return@replace "$sepPrefix$fixedYear-$mPad-$dPad"
+                }
+            }
+            m.value
+        }
+
+        // 2. Context-aware, strict reference-grounded & structural fix for the active profile currency
+        val currency = currencySymbol.trim().ifBlank { "Rs." }
+        // Re-join GPU FP16 space-split currency stutters like "Rs. 12,34 02.5.0" or "Rs. 12,340 .50"
+        // before matching amounts so no broken tail like "02.5.0" is left dangling after replacement.
+        out = out.replace(
+            Regex("(${Regex.escape(currency)}\\s*[\\d,]+)\\s+(\\d+(?:\\.\\d+)+\\b|\\.[\\d.]+\\b)"),
+            "$1$2"
+        )
+        val amountRegex = Regex("${Regex.escape(currency)}\\s*([\\d,]+(?:\\.\\d+)*)")
+        val knownAmounts = if (referenceText.isNotBlank()) {
+            amountRegex.findAll(referenceText).map { it.groupValues[1] }.distinct().toList()
+        } else {
+            emptyList()
+        }
+        val knownNumericValues = knownAmounts.mapNotNull { amtStr ->
+            amtStr.replace(",", "").toDoubleOrNull()?.let { DayBookParserAndHygiene.round2(it) to amtStr }
+        }.toMap()
+        val knownBySig = knownAmounts.groupBy { digitSignature(it) }
+        val knownByIntSig = knownAmounts.groupBy { digitSignature(it.substringBefore(".")) }
+        val unverifiedPlaceholder = "__UNVERIFIED_CURRENCY__"
+
+        out = amountRegex.replace(out) { m ->
+            val rawNum = m.groupValues[1]
+            // Avoid touching an incomplete trailing Rs. token mid-stream
+            if (isStreamingPartial && m.range.last >= out.length - 1) {
+                return@replace m.value
+            }
+
+            // (a) Already an exact verified amount from reference text (string or exact numeric value)
+            if (rawNum in knownAmounts) {
+                return@replace "$currency $rawNum"
+            }
+            val parsedVal = if (rawNum.count { it == '.' } <= 1) {
+                rawNum.replace(",", "").toDoubleOrNull()?.let { DayBookParserAndHygiene.round2(it) }
+            } else null
+            if (parsedVal != null && knownNumericValues.containsKey(parsedVal)) {
+                return@replace "$currency ${knownNumericValues.getValue(parsedVal)}"
+            }
+
+            // Detect malformed FP16 GPU digit stutters:
+            // - 4+ digits after any comma (e.g. 1,7300.00 or 1,1666.7 or 555,4400.00)
+            // - 4+ digits before a comma (e.g. 1000,1839.898)
+            // - double decimal point (e.g. 930.0.000 or 0.000.00 or 145,108.4.47)
+            // - 1 or 3+ digits after decimal point (e.g. 1,166.7 or 930.000)
+            val isMalformed = rawNum.contains(Regex(",\\d{4,}")) ||
+                rawNum.contains(Regex("\\d{4,},")) ||
+                rawNum.count { it == '.' } > 1 ||
+                rawNum.contains(Regex("\\.\\d{3,}$")) ||
+                rawNum.contains(Regex("\\.\\d$"))
+
+            if (isMalformed) {
+                // Try unambiguous collapsed-digit signature match against verified reference amounts
+                val sig = digitSignature(rawNum)
+                val sigMatches = knownBySig[sig].orEmpty()
+                if (sigMatches.size == 1) {
+                    return@replace "$currency ${sigMatches.first()}"
+                }
+                val intPart = rawNum.substringBefore(".")
+                val intMatches = knownByIntSig[digitSignature(intPart)].orEmpty()
+                if (intMatches.size == 1) {
+                    return@replace "$currency ${intMatches.first()}"
+                }
+                val bestKnown = findClosestReferenceAmount(rawNum, knownAmounts)
+                if (bestKnown != null) {
+                    return@replace "$currency $bestKnown"
+                }
+                if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
+                    unverifiedCount++
+                    return@replace unverifiedPlaceholder
+                }
+                return@replace "$currency ${repairMalformedAmountStructurally(rawNum)}"
+            }
+
+            // (b) Well-formatted but fabricated/merged configured-currency figure absent from the dossier
+            if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
+                unverifiedCount++
+                return@replace unverifiedPlaceholder
+            }
+            m.value
+        }
+
+        // Cleanly phrase blocked currency figures only when a Verified Figures header is shown above.
+        // When no header exists above, callers inspect unverifiedCurrencyCount and fall back to verified
+        // tool/deterministic output instead of emitting nonsensical "the verified figure above" prose.
+        if (out.contains(unverifiedPlaceholder)) {
+            if (hasVerifiedHeaderAbove) {
+                // Strip parenthetical unverified amounts like "(Rs. 99,888.00)"
+                out = out.replace(Regex("\\s*\\(\\s*$unverifiedPlaceholder\\s*\\)"), "")
+                // Collapse "of __UNVERIFIED_CURRENCY__" or "was __UNVERIFIED_CURRENCY__ across 111 entries" cleanly
+                out = out.replace(Regex("$unverifiedPlaceholder\\s+across\\s+\\d+\\s+entries", RegexOption.IGNORE_CASE), "the verified figure above")
+                out = out.replace(Regex("\\bof\\s+$unverifiedPlaceholder\\b", RegexOption.IGNORE_CASE), "shown in the verified figures above")
+                out = out.replace(unverifiedPlaceholder, "the verified figure above")
+                // Prevent doubled phrasing like "was the verified figure above" followed by extra spaces
+                out = out.replace(Regex(" {2,}"), " ")
+            } else {
+                out = out.replace(unverifiedPlaceholder, "[unverified figure]")
+            }
+        }
+
+        // 3. Generic double-decimal & 3-zero decimal cleanup outside configured-currency tokens
+        out = out.replace(Regex("(\\d[\\d,]*)\\.0+\\.0+\\b"), "$1.00")
+        out = out.replace(Regex("(\\d[\\d,]*)\\.(\\d)\\.\\2(\\d)\\b"), "$1.$2$3")
+        out = out.replace(Regex("(\\d[\\d,]*)\\.000+\\b"), "$1.00")
+        // Fix stuttered 4+ repeated leading digits before % (e.g. 44445.2% -> 445.2%)
+        out = out.replace(Regex("\\b(\\d)\\1{3,}(\\d(?:\\.\\d+)?%)"), "$1$1$2")
+
+        // 4. Fix GPU FP16 duration/horizon token glitches (e.g. "6month" -> "6-month",
+        //    "605-month" -> "65-month", "124-year" -> "24-month", "24-year" -> "24-month")
+        out = out.replace(Regex("\\b(\\d{1,3})(month|months|year|years)\\b", RegexOption.IGNORE_CASE), "$1-$2")
+        if (referenceText.isNotBlank()) {
+            val knownMonthCounts = Regex("\\b(\\d{1,3})(?:\\s*-?\\s*months?|m\\b)", RegexOption.IGNORE_CASE)
+                .findAll(referenceText)
+                .mapNotNull { it.groupValues[1].toIntOrNull() }
+                .filter { it in 1..180 }
+                .distinct()
+                .toList()
+            val knownYearCounts = Regex("\\b(\\d{1,2})\\s*(?:years?|yrs?\\b)", RegexOption.IGNORE_CASE)
+                .findAll(referenceText)
+                .mapNotNull { it.groupValues[1].toIntOrNull() }
+                .distinct()
+                .toSet()
+
+            if (knownMonthCounts.isNotEmpty()) {
+                // Repair absurd stuttered month counts like "605-month" -> "65-month"
+                out = Regex("\\b(\\d{3,4})(\\s*-?\\s*months?\\b)", RegexOption.IGNORE_CASE).replace(out) { m ->
+                    val rawDigits = m.groupValues[1]
+                    val suffix = m.groupValues[2]
+                    val rawInt = rawDigits.toIntOrNull() ?: return@replace m.value
+                    if (rawInt in knownMonthCounts) return@replace m.value
+                    val matched = knownMonthCounts.firstOrNull { known ->
+                        val ks = known.toString()
+                        ks.length >= 2 && isSubsequence(ks, rawDigits) && rawDigits.first() == ks.first() && rawDigits.last() == ks.last()
+                    }
+                    if (matched != null) "$matched$suffix" else m.value
+                }
+
+                // Repair absurd stuttered year counts like "124-year" or "24-year" when 24 Months is in referenceText
+                out = Regex("\\b(\\d{2,4})(\\s*-?\\s*)(years?\\b)", RegexOption.IGNORE_CASE).replace(out) { m ->
+                    val rawDigits = m.groupValues[1]
+                    val sep = m.groupValues[2]
+                    val rawInt = rawDigits.toIntOrNull() ?: return@replace m.value
+                    if (rawInt in knownYearCounts) return@replace m.value
+                    val directMonth = knownMonthCounts.firstOrNull { it == rawInt && rawInt >= 12 }
+                    if (directMonth != null) {
+                        val unit = if (m.groupValues[3].endsWith("s", ignoreCase = true)) "months" else "month"
+                        return@replace "$directMonth$sep$unit"
+                    }
+                    val suffixMonth = knownMonthCounts.firstOrNull { known ->
+                        val ks = known.toString()
+                        known >= 12 && rawDigits.endsWith(ks) && rawDigits.length == ks.length + 1
+                    }
+                    if (suffixMonth != null) {
+                        val unit = if (m.groupValues[3].endsWith("s", ignoreCase = true)) "months" else "month"
+                        "$suffixMonth$sep$unit"
+                    } else {
+                        m.value
+                    }
+                }
+            }
+        }
+        // 5. Strip GPU FP16 stray decimal/number garbage attached directly to English words
+        //    (e.g. "expenditure.000.0 total" -> "expenditure total", "cap.67 target.6.7" -> "cap target",
+        //    "that.17% of" -> "that of", "300-day average" -> "30-day average")
+        out = out.replace(Regex("([A-Za-z]{2,})\\.\\d+(?:\\.\\d+)*(%)?"), "$1")
+        out = out.replace(Regex("\\b300(\\s*-?\\s*days?\\b)", RegexOption.IGNORE_CASE), "30$1")
+        if (referenceText.contains("30-day", ignoreCase = true) || referenceText.contains("30 days", ignoreCase = true)) {
+            if (!referenceText.contains("3-day", ignoreCase = true)) {
+                out = out.replace(Regex("\\b3(-day\\s+spending\\b)", RegexOption.IGNORE_CASE), "30$1")
+            }
+        }
+
+        // 6. Integrity audit for residual GPU FP16 numeric corruption (e.g. "02.5.0" or "across 90667 entries")
+        // Ignore legitimate semantic version strings like "v1.8.10" by checking negative lookbehind for "v"/"V".
+        val hasCorruptedNumericToken = Regex("(?<![vV])\\b\\d[\\d,]*\\.\\d+\\.\\d+\\b")
+            .findAll(out)
+            .any { m -> referenceText.isBlank() || !referenceText.contains(m.value) }
+
+        val hasImpossibleEntryCount = maxPlausibleEntryCount > 0 &&
+            Regex("\\b(?:across|over|from|in|total\\s+of)\\s+(\\d{3,})\\s+(?:entries|transactions|rows|records)\\b", RegexOption.IGNORE_CASE)
+                .findAll(out)
+                .any { m ->
+                    val claimed = m.groupValues[1].toIntOrNull() ?: 0
+                    claimed > maxPlausibleEntryCount && !referenceText.contains(m.groupValues[1])
+                }
+
+        return GemmaGroundingAudit(
+            sanitizedText = out,
+            unverifiedCurrencyCount = unverifiedCount,
+            hasCorruptedNumericToken = hasCorruptedNumericToken,
+            hasImpossibleEntryCount = hasImpossibleEntryCount
+        )
+    }
+
+    private fun collapseDatePartToInt(rawDigits: String, minVal: Int, maxVal: Int): Int? {
+        val direct = rawDigits.toIntOrNull()
+        if (direct != null && direct in minVal..maxVal) return direct
+        val collapsed = digitSignature(rawDigits).toIntOrNull()
+        if (collapsed != null && collapsed in minVal..maxVal) return collapsed
+        val tail2 = rawDigits.takeLast(2).toIntOrNull()
+        if (tail2 != null && tail2 in minVal..maxVal) return tail2
+        return null
+    }
+
+    private fun digitSignature(numStr: String): String {
+        val digits = numStr.filter { it.isDigit() }
+        if (digits.isEmpty()) return ""
+        val sb = StringBuilder()
+        var prev = '\u0000'
+        for (ch in digits) {
+            if (ch != prev) {
+                sb.append(ch)
+                prev = ch
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun findClosestReferenceAmount(malformed: String, knownAmounts: List<String>): String? {
+        if (knownAmounts.isEmpty()) return null
+        val badDigits = malformed.filter { it.isDigit() }
+        val badSig = digitSignature(malformed)
+        if (badDigits.isEmpty()) return null
+        val badLeadLen = malformed.substringBefore(",").substringBefore(".").length
+        var best: String? = null
+        var bestScore = Int.MAX_VALUE
+        for (cand in knownAmounts) {
+            val candSig = digitSignature(cand)
+            val candDigits = cand.filter { it.isDigit() }
+            if (candDigits.isEmpty() || candDigits.first() != badDigits.first()) continue
+            val sigLev = levenshteinSmall(badSig, candSig)
+            val lenDiff = abs(badDigits.length - candDigits.length)
+            val eligible = candSig == badSig ||
+                (candDigits.length >= 4 && isSubsequence(candSig, badSig) && (badSig.length - candSig.length) <= 2 && lenDiff <= 4) ||
+                (badDigits.length >= 4 && isSubsequence(badSig, candSig) && (candSig.length - badSig.length) <= 1 && lenDiff <= 2) ||
+                (sigLev <= 1 && lenDiff <= 2)
+            if (eligible) {
+                val candLeadLen = cand.substringBefore(",").substringBefore(".").length
+                val leadPenalty = if (malformed.contains(",") && cand.contains(",") && badLeadLen <= 3 && badLeadLen != candLeadLen) 2 else 0
+                val score = sigLev * 2 + lenDiff + leadPenalty
+                if (score < bestScore) {
+                    bestScore = score
+                    best = cand
+                }
+            }
+        }
+        return if (bestScore <= 8) best else null
+    }
+
+    private fun isSubsequence(short: String, long: String): Boolean {
+        var i = 0
+        for (ch in long) {
+            if (i < short.length && short[i] == ch) i++
+        }
+        return i == short.length
+    }
+
+    private fun levenshteinSmall(a: String, b: String): Int {
+        if (a == b) return 0
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = dp[0]
+            dp[0] = i
+            for (j in 1..b.length) {
+                val temp = dp[j]
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+                prev = temp
+            }
+        }
+        return dp[b.length]
+    }
+
+    private fun repairMalformedAmountStructurally(rawNum: String): String {
+        var s = rawNum
+        // Collapse double decimals like 930.0.000 -> 930.00 or 145,108.4.47 -> 145,108.47
+        s = s.replace(Regex("\\.0+\\.0+$"), ".00")
+        s = s.replace(Regex("\\.(\\d)\\.\\1(\\d)$"), ".$1$2")
+        // Collapse 3+ trailing zero decimals
+        s = s.replace(Regex("\\.000+$"), ".00")
+        // Fix 4-digit group after comma (e.g. 1,7300.00 -> 1,730.00, 1,1666.7 -> 1,166.67, 1,0000.00 -> 1,000.00)
+        s = Regex("(\\d+),(\\d{4})(\\.\\d+)?").replace(s) { m ->
+            val lead = m.groupValues[1]
+            val four = m.groupValues[2]
+            val dec = m.groupValues[3]
+            val fixedThree = Regex("(\\d)\\1").replaceFirst(four, "$1").take(3)
+            val fixedDec = when {
+                dec.isEmpty() -> ""
+                dec.length == 2 -> "${dec}0" // .7 -> .70 fallback
+                dec.length > 3 -> dec.take(3)
+                else -> dec
+            }
+            "$lead,$fixedThree$fixedDec"
+        }
+        // Fix 4-digit group before comma (e.g. 1000,183.98 -> 100,183.98)
+        s = Regex("\\b(\\d{4}),(\\d{3})").replace(s) { m ->
+            val fixedLead = Regex("(\\d)\\1").replaceFirst(m.groupValues[1], "$1")
+            "$fixedLead,${m.groupValues[2]}"
+        }
+        return s
+    }
+
+    fun buildDeterministicReply(
+        userQuery: String,
+        snapshot: ExecutiveSnapshot,
+        profile: SecretaryProfile,
+        transactions: List<TransactionRecord> = emptyList(),
+        recentContextHint: String = "",
+        today: LocalDate = LocalDate.now()
+    ): String {
+        val q = userQuery.lowercase(Locale.US)
+        val c = profile.currencySymbol
+        val ledgerMatch = LedgerQueryEngine.tryAnswerQuery(userQuery, transactions, c, today)
+        if (ledgerMatch != null) {
+            return if (ledgerMatch.exactOnlyMode) ledgerMatch.conciseAnswer else ledgerMatch.verifiedDetailsBlock
+        }
+        val ssfMatch = isSsfLoanQuery(userQuery, recentContextHint, snapshot)
+        return when {
+            ssfMatch -> {
+                val ssf = snapshot.ssfSummary
+                val plan = snapshot.ssfPayoffPlan
+                val customReq = SsfLoanPayoffPlanner.parseCustomQuery(userQuery)
+                val monthlyCapacity = (snapshot.last30DaysIncome - snapshot.last30DaysExpense).coerceAtLeast(0.0)
+                val customResult = if (plan != null && customReq != null) {
+                    SsfLoanPayoffPlanner.evaluateCustomRequest(
+                        plan = plan,
+                        request = customReq,
+                        currency = c,
+                        monthlyCapacity = monthlyCapacity,
+                        today = today
+                    )
+                } else null
+
+                buildString {
+                    if (customResult != null) {
+                        appendLine("${customResult.title}:")
+                        if (!customResult.coversMonthlyInterest) {
+                            appendLine("• Monthly Payment: ${formatMoney(c, customResult.monthlyPayment)}/mo [Below Monthly Interest]")
+                            appendLine("• Guidance: ${customResult.note}")
+                        } else {
+                            appendLine("• Required Monthly Payment: ${formatMoney(c, customResult.monthlyPayment)}/mo [${customResult.affordabilityLabel}]")
+                            appendLine("• Payoff Target: ${customResult.durationLabel} · Clears by ${customResult.payoffDateLabel}")
+                            appendLine("• Est. Future Interest: ${formatMoney(c, customResult.totalFutureInterest)} · Total Outlay: ${formatMoney(c, customResult.totalCashOutlay)}")
+                            if (customResult.appliedLumpSum > 0.0) {
+                                appendLine("• Lump Sum Applied: ${formatMoney(c, customResult.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, customResult.remainingPrincipal)} (${formatMoney(c, customResult.dailyInterestAfter)}/day)")
+                            }
+                            appendLine("• Comparison: ${customResult.note}")
+                            val paymentsBeforeAshad = customResult.monthlyPayment * customResult.ashadPaymentMonths
+                            val paymentWindow = "${customResult.ashadPaymentMonths} month${if (customResult.ashadPaymentMonths == 1) "" else "s"}"
+                            val ashadNote = if (customResult.annualPaymentCoversAshadInterest) {
+                                "Your planned payments through Ashad ($paymentWindow; ${formatMoney(c, paymentsBeforeAshad)} total) cover the projected FY interest after the selected lump sum (${formatMoney(c, customResult.projectedAshadInterest)})."
+                            } else {
+                                "Your planned payments through Ashad ($paymentWindow) total ${formatMoney(c, paymentsBeforeAshad)}; ensure at least ${formatMoney(c, customResult.projectedAshadInterest)} projected FY interest after the selected lump sum is cleared by Ashad end (${plan?.nextAshadEndIso ?: "July 15"}) to avoid +1% penal interest."
+                            }
+                            appendLine("• Ashad-End Check: $ashadNote")
+                        }
+                        appendLine()
+                    }
+                    appendLine("Balance Sheet & SSF Special Loan Payoff Plan:")
+                    appendLine("• Debit Account: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}")
+                    appendLine("• SSF Refundable Savings: ${formatMoney(c, ssf.refundableAmount)} (${ssf.contributedMonths} months · Posted Return ${formatMoney(c, ssf.interestAmount)} · FY Accrued ${formatMoney(c, ssf.accruedInterest)})")
+                    appendLine("• SSF Special Loan (Applied ${ssf.loanAppliedPeriod}x): Total Due ${formatMoney(c, ssf.totalDueAmount)} (Principal ${formatMoney(c, ssf.duePrincipal)} + Accrued Interest ${formatMoney(c, ssf.accountInterest)}) | Net Equity: ${formatMoney(c, ssf.netEquity)}")
+                    if (plan != null) {
+                        appendLine()
+                        appendLine("Official SSF Nepal Rates & Deadline (FY 2083/84):")
+                        appendLine("• Special Loan Rate: ${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% p.a. (${formatMoney(c, plan.dailyInterestNow)}/day · ${formatMoney(c, plan.monthlyInterestNow)}/mo) vs. Savings Return ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% p.a. (Net Spread ${String.format(Locale.US, "%.2f", plan.netBorrowingSpreadPct)}%)")
+                        appendLine("• Mandatory Ashad-End Interest Clearance (${plan.nextAshadEndIso} · ${plan.daysToAshadEnd} days left): Projected FY interest ${formatMoney(c, plan.projectedInterestByAshadEnd)} (~${formatMoney(c, plan.monthlyInterestOnlyForAshad)}/mo minimum to avoid +${String.format(Locale.US, "%.0f", plan.penalRatePct)}% penal interest)")
+                        if (plan.appliedLumpSum > 0.0 && customResult == null) {
+                            appendLine("• Planned Lump Sum: ${formatMoney(c, plan.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, plan.remainingPrincipalAfterLumpSum)} (${formatMoney(c, plan.dailyInterestAfterLumpSum)}/day)")
+                        }
+                        appendLine()
+                        appendLine("Standard Payoff Benchmarks:")
+                        plan.scenarios.forEach { sc ->
+                            val savedNote = if (sc.interestSavedVs36m > 50.0) " · saves ${formatMoney(c, sc.interestSavedVs36m)} vs 36m" else ""
+                            appendLine("• ${sc.label} (by ${sc.payoffDateLabel}): ${formatMoney(c, sc.monthlyPayment)}/mo · Est. Interest ${formatMoney(c, sc.totalFutureInterest)} [${sc.affordabilityLabel}]$savedNote")
+                        }
+                        if (plan.claraTips.isNotEmpty() && customResult == null) {
+                            appendLine()
+                            appendLine("Clara's Payoff Recommendations:")
+                            plan.claraTips.take(3).forEach { tip -> appendLine("• $tip") }
+                        }
+                    }
+                }.trim()
+            }
+            q.contains("daily expense") || q.contains("daily spend") || q.contains("day by day") || q.contains("daily plan") -> {
+                val recent7 = snapshot.dailyExpenses14d.takeLast(7).reversed()
+                val dayLines = recent7.joinToString("\n") { d ->
+                    val catHint = if (d.topCategory.isNotBlank()) " · ${d.topCategory}" else ""
+                    "• ${d.dateIso} (${d.dayShortLabel}): ${formatMoney(c, d.totalSpend)} [${d.status.label}]$catHint"
+                }
+                val adviceLines = snapshot.dailyCoachingSuggestions.joinToString("\n") { "• $it" }
+                buildString {
+                    appendLine("Daily Expense Coach (Target ${formatMoney(c, snapshot.dailyBudgetAllowance)}/day · 7d Avg ${formatMoney(c, snapshot.avgDailySpend7d)}/day):")
+                    if (snapshot.dailyCoachingHeadline.isNotBlank()) {
+                        appendLine(snapshot.dailyCoachingHeadline)
+                    }
+                    appendLine()
+                    appendLine("Last 7 Days:")
+                    appendLine(dayLines)
+                    if (adviceLines.isNotBlank()) {
+                        appendLine()
+                        appendLine("Suggestions:")
+                        append(adviceLines)
+                    }
+                }.trim()
+            }
+            q.contains("yesterday") || q.contains("today's spend") || q.contains("spent today") || q.contains("spend today") -> {
+                val targetDate = if (q.contains("yesterday")) today.minusDays(1) else today
+                val targetIso = targetDate.format(isoFmt)
+                val label = if (q.contains("yesterday")) "Yesterday ($targetIso)" else "Today ($targetIso)"
+                val rows = transactions.filter { it.dateIso == targetIso && it.debit > 0.0 }
+                if (rows.isEmpty()) {
+                    "No transactions are recorded for $label in your current Day Book snapshot. Tap Sync or Log in Finances if you have new entries to add."
+                } else {
+                    val totalDebit = DayBookParserAndHygiene.round2(rows.sumOf { it.debit })
+                    val totalCredit = DayBookParserAndHygiene.round2(rows.sumOf { it.credit })
+                    val lines = rows.joinToString("\n") { tx ->
+                        val amt = if (tx.debit > 0) "-${formatMoney(c, tx.debit)}" else "+${formatMoney(c, tx.credit)}"
+                        "• ${tx.normalizedDescription.ifBlank { "(No description)" }}: $amt (${tx.category})"
+                    }
+                    val uncatCount = rows.count { it.category.equals("Uncategorized", ignoreCase = true) }
+                    val clarifyNote = if (uncatCount > 0) {
+                        "\n\nClarification needed: $uncatCount entr${if (uncatCount == 1) "y is" else "ies are"} uncategorized — tap them in Finances to label what they were for."
+                    } else ""
+                    buildString {
+                        appendLine("$label Spending Breakdown (${formatMoney(c, totalDebit)} spent${if (totalCredit > 0) " · ${formatMoney(c, totalCredit)} received" else ""}):")
+                        append(lines)
+                        if (clarifyNote.isNotEmpty()) append(clarifyNote)
+                    }.trim()
+                }
+            }
+            q.contains("leak") || q.contains("category") || q.contains("spend") || q.contains("budget") || q.contains("alcohol") || q.contains("cigar") || q.contains("tobacco") -> {
+                val cats = if (snapshot.topCategories30d.isEmpty()) {
+                    "No categorized spending synced yet."
+                } else {
+                    snapshot.topCategories30d.joinToString("\n") {
+                        "• ${it.category}: ${formatMoney(c, it.amount)} (${it.sharePercent}%, ${it.count} entries)"
+                    }
+                }
+                """
+                30-Day Spending Breakdown (${formatMoney(c, snapshot.last30DaysExpense)} total | ${formatMoney(c, snapshot.dailyBurnRate30d)}/day):
+                $cats
+
+                Active month (${snapshot.currentMonthKey}) budget status: ${snapshot.budgetUsedPercent}% of ${formatMoney(c, profile.monthlySpendBudget)}.
+                ${if (snapshot.tobaccoAlcohol30d > 0) "Notable discretionary lever: Tobacco & Alcohol is ${formatMoney(c, snapshot.tobaccoAlcohol30d)} over 30 days." else ""}
+                """.trimIndent()
+            }
+            q.contains("credit") || q.contains("net worth") -> {
+                val ssf = snapshot.ssfSummary
+                buildString {
+                    appendLine("Balance Sheet & Net Position:")
+                    appendLine("• Debit Account: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}")
+                    if (ssf.refundableAmount > 0.0) {
+                        appendLine("• SSF Net Equity: ${formatMoney(c, ssf.netEquity)} (Saved ${formatMoney(c, ssf.refundableAmount)} − Loan ${formatMoney(c, ssf.totalDueAmount)})")
+                    }
+                }.trim()
+            }
+            else -> buildDeterministicBriefing(snapshot, profile)
+        }
+    }
+
+    fun formatMoney(currency: String, amount: Double): String {
+        val sign = if (amount < 0) "-" else ""
+        return "$sign$currency ${String.format(Locale.US, "%,.2f", abs(amount))}"
+    }
+
+    fun formatWholeMoney(currency: String, amount: Double): String {
+        val sign = if (amount < 0) "-" else ""
+        return "$sign$currency ${String.format(Locale.US, "%,.0f", abs(amount))}"
+    }
+
+    fun formatCompactMoney(currency: String, amount: Double): String {
+        val sign = if (amount < 0) "-" else ""
+        val mag = abs(amount)
+        return when {
+            mag >= 1_000_000.0 -> "$sign$currency ${String.format(Locale.US, "%.2fM", mag / 1_000_000.0)}"
+            mag >= 100_000.0 -> "$sign$currency ${String.format(Locale.US, "%.1fk", mag / 1_000.0)}"
+            else -> "$sign$currency ${String.format(Locale.US, "%,.0f", mag)}"
+        }
+    }
+
+    fun formatSignedMoney(currency: String, amount: Double): String {
+        val sign = if (amount >= 0) "+" else "-"
+        return "$sign$currency ${String.format(Locale.US, "%,.2f", abs(amount))}"
+    }
+}

@@ -1,0 +1,29 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Warm editorial linen crest inside the 66dp adaptive safe zone -->
+    <path
+        android:fillColor="#F6F2EA"
+        android:pathData="M54,23 C71.12,23 85,36.88 85,54 C85,71.12 71.12,85 54,85 C36.88,85 23,71.12 23,54 C23,36.88 36.88,23 54,23 Z" />
+    <!-- Midnight Sapphire editorial C monogram -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#172047"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M64,39 C60.5,35.5 55.8,34 51,34 C40.5,34 33,42.8 33,54 C33,65.2 40.5,74 51,74 C57.2,74 62.4,71.2 65.8,66.8" />
+    <!-- Subtle editorial ledger bars inside the C counter -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#2A54EC"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:pathData="M48,50 L62,50 M48,58 L57,58" />
+    <!-- Electric Iris four-point intelligence spark cleanly inside safe zone -->
+    <path
+        android:fillColor="#635BFF"
+        android:pathData="M71,33.5 L72.5,37.5 L76.5,39 L72.5,40.5 L71,44.5 L69.5,40.5 L65.5,39 L69.5,37.5 Z" />
+</vector>

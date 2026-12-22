@@ -35,7 +35,8 @@ object LedgerQueryEngine {
         val category: String,
         val amount: Double,
         val isCreditCard: Boolean,
-        val fromSplit: Boolean
+        val fromSplit: Boolean,
+        val accountTag: String = ""
     )
 
     data class LedgerQueryResult(
@@ -142,7 +143,10 @@ object LedgerQueryEngine {
         "debit", "debits", "debited", "debiting", "withdrawn", "deducted",
         "recorded", "statement", "statements", "book", "books", "sheet", "sheets",
         "inflow", "inflows", "outflow", "outflows", "excluding", "exclude", "except", "without", "minus",
-        "clara", "brief", "short", "answer"
+        "clara", "brief", "short", "answer",
+        "biggest", "largest", "highest", "greatest", "most", "top", "maximum", "max",
+        "smallest", "lowest", "minimum", "min", "expensive", "major", "main", "single",
+        "payout", "payouts", "earning", "earnings", "spendings", "purchases", "salaries"
     )
 
     private val exclusionClauseRegex = Regex(
@@ -208,7 +212,8 @@ object LedgerQueryEngine {
             .lowercase(Locale.US)
         val analyticalOrActionCues = listOf(
             "advice", "advise", "analy", "suggest", "recommend", "plan", "strategy",
-            "why", "how can", "how do i", "how to", "reduce", "cut", "save more",
+            "tip", "tips", "save", "saving", "savings", "coach", "review", "improve", "help me",
+            "why", "how can", "how do i", "how to", "reduce", "cut", "trim",
             "compare", "versus", " vs ", "trend", "breakdown", "category wise", "by category",
             "top ", "highest", "biggest", "most expensive", "average", "avg", "forecast",
             "remind", "schedule", "task", "log ", "add ", "sync", "refresh", "remember"
@@ -242,7 +247,8 @@ object LedgerQueryEngine {
             "schedule", "calendar", "meeting", "task", "remind",
             "step", "walk", "calor", "sleep", "heart", "watch",
             "daily expense", "daily spend", "day by day", "daily plan",
-            "leak", "leaking", "full financial", "audit", "briefing"
+            "leak", "leaking", "full financial", "audit", "briefing",
+            "tips to save", "save money", "saving tips", "savings tips", "how to save", "how can i save", "trim spend"
         )
         if (excludedDomains.any { q.contains(it) }) return null
 
@@ -287,15 +293,21 @@ object LedgerQueryEngine {
                 "\\b(?:on|for)\\s+(?!(?:all|this|last|past|the|my|me|today|yesterday|now|date|total|amount|debit|credit|everything|anything)\\b)[a-z0-9]{2,}",
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(queryForExtraction)
-        val asksAggregateLedgerTotals = mentionsDebitTotal || mentionsCreditTotal ||
-            Regex("\\b(?:whole\\s+total|grand\\s+total|total\\s+amount|total\\s+spend|total\\s+spending|total\\s+expense|total\\s+income|total\\s+debit(?:ed)?|total\\s+credit(?:ed)?)\\b")
+        val isTopRankingQuery = Regex("\\b(?:biggest|largest|highest|greatest|most\\s+expensive|maximum|max|top\\s+\\d*|major)\\b")
+            .containsMatchIn(q)
+        val isStrictSalaryQuery = Regex("\\bsalar(?:y|ies)\\b").containsMatchIn(q) &&
+            !Regex("\\b(?:income|incomes|earning|earnings|credit|credits|inflow|inflows)\\b").containsMatchIn(q)
+        val asksAggregateLedgerTotals = mentionsDebitTotal || mentionsCreditTotal || isTopRankingQuery ||
+            Regex("\\b(?:whole\\s+total|grand\\s+total|total\\s+amount|total\\s+spend|total\\s+spending|total\\s+spendings|total\\s+expense|total\\s+income|total\\s+debit(?:ed)?|total\\s+credit(?:ed)?)\\b")
                 .containsMatchIn(q)
 
         val defaultAllInPeriodTarget = TargetFilter.AllInPeriod(
-            label = when (direction) {
-                QueryDirection.BOTH -> "Total Debit & Credit"
-                QueryDirection.INCOME -> if (mentionsCreditTotal) "Total Credit" else "Total Income"
-                QueryDirection.EXPENSE -> if (mentionsDebitTotal) "Total Debit" else "Total Spending"
+            label = when {
+                isTopRankingQuery && direction == QueryDirection.INCOME -> "Biggest Income"
+                isTopRankingQuery && direction == QueryDirection.EXPENSE -> "Biggest Spendings"
+                direction == QueryDirection.BOTH -> "Total Debit & Credit"
+                direction == QueryDirection.INCOME -> if (mentionsCreditTotal) "Total Credit" else "Total Income"
+                else -> if (mentionsDebitTotal) "Total Debit" else "Total Spending"
             }
         )
 
@@ -315,10 +327,14 @@ object LedgerQueryEngine {
                 keywords = alcoholKeywords,
                 exactCategories = listOf("Alcohol")
             )
+            isStrictSalaryQuery -> TargetFilter.SalaryOnly(label = "Salary")
             else -> {
                 val matchedCat = matchExplicitCategory(q)
                 val extractedKeywords = extractItemKeywords(queryForExtraction)
                 when {
+                    // For broad "biggest income" / "top income" queries, search ALL non-self inflows (not only Salary & Income category)
+                    isTopRankingQuery && direction == QueryDirection.INCOME && matchedCat == "Salary & Income" && extractedKeywords.isEmpty() ->
+                        defaultAllInPeriodTarget
                     // Explicit item keywords take priority when the user names an item (e.g. "item named khaja", "for khaja")
                     matchedCat != null && extractedKeywords.isNotEmpty() -> {
                         val itemKeywords = extractItemKeywords(stripCategoryTerms(queryForExtraction, matchedCat))
@@ -451,10 +467,20 @@ object LedgerQueryEngine {
             )
         }
 
-        val matchRes = collectMatchesWithStats(transactions, direction, dateRange, targetMode, excludeTerms)
+        val excludeSelfTransfers = (isTopRankingQuery || (targetMode is TargetFilter.AllInPeriod && direction == QueryDirection.EXPENSE && !mentionsDebitTotal)) &&
+            !q.contains("transfer") && !q.contains("self")
+        val matchRes = collectMatchesWithStats(
+            transactions = transactions,
+            direction = direction,
+            range = dateRange,
+            filter = targetMode,
+            excludeTerms = excludeTerms,
+            excludeSelfTransfers = excludeSelfTransfers
+        )
         val matches = matchRes.matches
         val total = DayBookParserAndHygiene.round2(matches.sumOf { it.amount })
         val count = matches.size
+        val topRanked = if (isTopRankingQuery) matches.sortedByDescending { it.amount } else emptyList()
 
         // Compute all-time / current-year comparison when querying a bounded period
         val comparisonNote = if (!dateRange.isAllTime && targetMode !is TargetFilter.AllInPeriod) {
@@ -489,8 +515,15 @@ object LedgerQueryEngine {
         val exclSuffix = if (excludeTerms.isNotEmpty()) " (excluding ${excludeTerms.joinToString(", ")})" else ""
 
         val conciseAnswer = buildString {
-            append("**$moneyStr**")
-            append(" — $verb ${targetMode.label} in ${dateRange.label}$exclSuffix ($count $entryWord).")
+            if (isTopRankingQuery && topRanked.isNotEmpty()) {
+                val top = topRanked.first()
+                val acctSuffix = if (top.accountTag.isNotBlank()) " [${top.accountTag}]" else ""
+                append("**${ExecutiveAnalyticsEngine.formatMoney(currency, top.amount)}**")
+                append(" — largest ${if (direction == QueryDirection.INCOME) "income" else "spending"}: ${top.label.ifBlank { "(No description)" }} on ${top.dateIso}$acctSuffix (${top.category}).")
+            } else {
+                append("**$moneyStr**")
+                append(" — $verb ${targetMode.label} in ${dateRange.label}$exclSuffix ($count $entryWord).")
+            }
             if (coverageNote != null) {
                 append("\n$coverageNote")
             }
@@ -498,8 +531,24 @@ object LedgerQueryEngine {
 
         val details = buildString {
             appendLine("Ledger Query — ${targetMode.label} (${dateRange.label})$exclSuffix:")
-            appendLine("• Exact Total: $moneyStr across $count $entryWord")
-            if (targetMode is TargetFilter.AllInPeriod) {
+            if (isTopRankingQuery && topRanked.isNotEmpty()) {
+                val top = topRanked.first()
+                val acctSuffix = if (top.accountTag.isNotBlank()) " [${top.accountTag}]" else ""
+                appendLine("• Largest Single Entry: ${ExecutiveAnalyticsEngine.formatMoney(currency, top.amount)} on ${top.dateIso} — ${top.label.ifBlank { "(No description)" }}$acctSuffix (${top.category})")
+                if (direction == QueryDirection.INCOME) {
+                    val topSalary = topRanked.firstOrNull {
+                        it.label.contains("salary", ignoreCase = true) ||
+                            (it.category.equals("Salary & Income", ignoreCase = true) && !it.label.contains("loan", ignoreCase = true))
+                    }
+                    if (topSalary != null && topSalary != top) {
+                        appendLine("• Largest Salary Payout: ${ExecutiveAnalyticsEngine.formatMoney(currency, topSalary.amount)} on ${topSalary.dateIso} — ${topSalary.label}")
+                    }
+                }
+                appendLine("• Scope Total: $moneyStr across $count $entryWord (excluding self-transfers)")
+            } else {
+                appendLine("• Exact Total: $moneyStr across $count $entryWord")
+            }
+            if (targetMode is TargetFilter.AllInPeriod && !isTopRankingQuery) {
                 val dcTotal = DayBookParserAndHygiene.round2(matches.filter { !it.isCreditCard }.sumOf { it.amount })
                 val ccTotal = DayBookParserAndHygiene.round2(matches.filter { it.isCreditCard }.sumOf { it.amount })
                 if (ccTotal > 0.0) {
@@ -517,11 +566,20 @@ object LedgerQueryEngine {
             if (comparisonNote != null) {
                 appendLine("• Context: $comparisonNote")
             }
-            if (matches.isNotEmpty()) {
+            if (isTopRankingQuery && topRanked.isNotEmpty()) {
+                val shown = topRanked.take(8)
+                appendLine()
+                appendLine("Top ${shown.size} Largest Entries (highest first):")
+                shown.forEachIndexed { idx, e ->
+                    val acct = if (e.accountTag.isNotBlank()) "[${e.accountTag}] " else if (e.isCreditCard) "[CC] " else ""
+                    val splitTag = if (e.fromSplit) " [Split item]" else ""
+                    appendLine("${idx + 1}. ${e.dateIso}: $acct${e.label.ifBlank { "(No description)" }} — ${ExecutiveAnalyticsEngine.formatMoney(currency, e.amount)} (${e.category})$splitTag")
+                }
+            } else if (matches.isNotEmpty()) {
                 appendLine()
                 appendLine("Matching Entries (${if (matches.size > 8) "latest 8 of ${matches.size}" else "all ${matches.size}"}):")
                 matches.takeLast(8).reversed().forEach { e ->
-                    val acct = if (e.isCreditCard) "[CC] " else ""
+                    val acct = if (e.accountTag.isNotBlank()) "[${e.accountTag}] " else if (e.isCreditCard) "[CC] " else ""
                     val splitTag = if (e.fromSplit) " [Split item]" else ""
                     appendLine("• ${e.dateIso}: $acct${e.label.ifBlank { "(No description)" }} — ${ExecutiveAnalyticsEngine.formatMoney(currency, e.amount)} (${e.category})$splitTag")
                 }
@@ -557,6 +615,7 @@ object LedgerQueryEngine {
         class CategoryOnly(label: String, val categoryName: String) : TargetFilter(label)
         class CategoryAndItem(label: String, val categoryName: String, val keywords: List<String>) : TargetFilter(label)
         class ItemKeywords(label: String, val keywords: List<String>) : TargetFilter(label)
+        class SalaryOnly(label: String) : TargetFilter(label)
         class AllInPeriod(label: String) : TargetFilter(label)
     }
 
@@ -565,8 +624,9 @@ object LedgerQueryEngine {
         direction: QueryDirection,
         range: DateRangeSpec,
         filter: TargetFilter,
-        excludeTerms: List<String> = emptyList()
-    ): List<MatchedEntry> = collectMatchesWithStats(transactions, direction, range, filter, excludeTerms).matches
+        excludeTerms: List<String> = emptyList(),
+        excludeSelfTransfers: Boolean = false
+    ): List<MatchedEntry> = collectMatchesWithStats(transactions, direction, range, filter, excludeTerms, excludeSelfTransfers).matches
 
     private fun matchesExclusion(
         primaryText: String,
@@ -579,19 +639,44 @@ object LedgerQueryEngine {
         return excludeTerms.any { term -> containsWordOrStem(combined, term) || combined.contains(term, ignoreCase = true) }
     }
 
+    private fun accountTagFor(tx: TransactionRecord): String = when (tx.accountType) {
+        AccountType.CREDIT -> "CC"
+        AccountType.SIDDHARTHA -> "Siddhartha"
+        AccountType.MYRA_NABIL -> "Myra"
+        AccountType.CASH_WALLET -> "Cash Wallet"
+        AccountType.SHOP_CREDIT -> "Khata"
+        AccountType.WIFE_CASH -> "Cash · Wife"
+        AccountType.OTHER_BANK -> tx.fundingSource.ifBlank { "Other Bank" }
+        AccountType.DEBIT -> ""
+    }
+
+    private fun isSelfOrPassThroughForRanking(tx: TransactionRecord): Boolean {
+        if (DayBookParserAndHygiene.isSelfTransfer(tx) || DayBookParserAndHygiene.isIpoCasbaAllotment(tx)) return true
+        val d = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+        return d.contains("siroj gurung self") ||
+            d.contains("siroj gurung same") ||
+            d.contains("siroj gurung-transfer") ||
+            d.contains("cash deposited by") ||
+            d.contains("gap loan") ||
+            d.contains("special loan")
+    }
+
     private fun collectMatchesWithStats(
         transactions: List<TransactionRecord>,
         direction: QueryDirection,
         range: DateRangeSpec,
         filter: TargetFilter,
-        excludeTerms: List<String> = emptyList()
+        excludeTerms: List<String> = emptyList(),
+        excludeSelfTransfers: Boolean = false
     ): MatchCollectionResult {
         val out = mutableListOf<MatchedEntry>()
         var excludedCount = 0
         for (tx in transactions) {
             if (tx.dateIso.length != 10 || tx.dateIso == "0000-00-00") continue
             if (tx.dateIso < range.startIso || tx.dateIso > range.endIso) continue
+            if (excludeSelfTransfers && isSelfOrPassThroughForRanking(tx)) continue
             val isCc = tx.accountType == AccountType.CREDIT
+            val acctTag = accountTagFor(tx)
 
             if (direction == QueryDirection.INCOME) {
                 if (tx.credit <= 0.0) continue
@@ -606,7 +691,8 @@ object LedgerQueryEngine {
                         category = tx.category,
                         amount = tx.credit,
                         isCreditCard = isCc,
-                        fromSplit = false
+                        fromSplit = false,
+                        accountTag = acctTag
                     )
                 }
             } else {
@@ -627,7 +713,8 @@ object LedgerQueryEngine {
                                 category = part.category,
                                 amount = part.amount,
                                 isCreditCard = isCc,
-                                fromSplit = true
+                                fromSplit = true,
+                                accountTag = acctTag
                             )
                         }
                     }
@@ -643,7 +730,8 @@ object LedgerQueryEngine {
                             category = tx.category,
                             amount = tx.debit,
                             isCreditCard = isCc,
-                            fromSplit = false
+                            fromSplit = false,
+                            accountTag = acctTag
                         )
                     }
                 }
@@ -672,6 +760,16 @@ object LedgerQueryEngine {
             is TargetFilter.KeywordSubfilter -> {
                 filter.exactCategories.any { category.equals(it, ignoreCase = true) } ||
                     filter.keywords.any { containsWordOrStem(text, it) }
+            }
+            is TargetFilter.SalaryOnly -> {
+                val isLoanDisbursement = text.contains("gap loan") || text.contains("special loan") ||
+                    Regex("\\bloan\\b").containsMatchIn(text) || text.contains("ssf:")
+                if (isLoanDisbursement) {
+                    false
+                } else {
+                    text.contains("salary") || text.contains("payroll") || text.contains("sal-") ||
+                        category.equals("Salary & Income", ignoreCase = true)
+                }
             }
             is TargetFilter.ItemKeywords -> {
                 // Match ALL extracted item keywords (or phrase) in description/split label

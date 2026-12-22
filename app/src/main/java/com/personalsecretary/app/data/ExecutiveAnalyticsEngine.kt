@@ -995,7 +995,10 @@ object ExecutiveAnalyticsEngine {
 
         // General financial question: show compact exact key figures
         return buildString {
-            appendLine("• Liquid Debit: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus: ${formatMoney(c, snapshot.investableSurplus)}")
+            val bankSplit = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) {
+                " (Nabil ${formatMoney(c, snapshot.debitBalance)} · SBL ${formatMoney(c, snapshot.siddharthaBalance)} · Myra ${formatMoney(c, snapshot.myraNabilBalance)})"
+            } else ""
+            appendLine("• Cumulative Liquid: ${formatMoney(c, snapshot.cumulativeLiquidBalance)}$bankSplit | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus: ${formatMoney(c, snapshot.investableSurplus)}")
             appendLine("• Today (${today.format(isoFmt)}): ${formatMoney(c, snapshot.todaySpend)} | Yesterday: ${formatMoney(c, snapshot.yesterdaySpend)} | Daily Cap: ${formatMoney(c, snapshot.dailyBudgetAllowance)}/d")
             append("• Active Month (${snapshot.currentMonthKey}): ${formatMoney(c, snapshot.currentMonthExpense)} spent (${snapshot.budgetUsedPercent.toInt()}% of ${formatMoney(c, profile.monthlySpendBudget)})")
             if (snapshot.ssfSummary.refundableAmount > 0.0) {
@@ -1571,19 +1574,22 @@ object ExecutiveAnalyticsEngine {
                         "• ${it.category}: ${formatMoney(c, it.amount)} (${it.sharePercent}%, ${it.count} entries)"
                     }
                 }
-                """
-                30-Day Spending Breakdown (${formatMoney(c, snapshot.last30DaysExpense)} total | ${formatMoney(c, snapshot.dailyBurnRate30d)}/day):
-                $cats
-
-                Active month (${snapshot.currentMonthKey}) budget status: ${snapshot.budgetUsedPercent}% of ${formatMoney(c, profile.monthlySpendBudget)}.
-                ${if (snapshot.tobaccoAlcohol30d > 0) "Notable discretionary lever: Tobacco & Alcohol is ${formatMoney(c, snapshot.tobaccoAlcohol30d)} over 30 days." else ""}
-                """.trimIndent()
+                buildString {
+                    appendLine("30-Day Spending Breakdown (${formatMoney(c, snapshot.last30DaysExpense)} total | ${formatMoney(c, snapshot.dailyBurnRate30d)}/day):")
+                    appendLine(cats)
+                    appendLine()
+                    append("Active month (${snapshot.currentMonthKey}) budget status: ${snapshot.budgetUsedPercent}% of ${formatMoney(c, profile.monthlySpendBudget)}.")
+                    if (snapshot.tobaccoAlcohol30d > 0) {
+                        appendLine()
+                        append("Notable discretionary lever: Tobacco & Alcohol is ${formatMoney(c, snapshot.tobaccoAlcohol30d)} over 30 days.")
+                    }
+                }.trim()
             }
             q.contains("credit") || q.contains("net worth") -> {
                 val ssf = snapshot.ssfSummary
                 buildString {
                     appendLine("Balance Sheet & Net Position:")
-                    appendLine("• Debit Account: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}")
+                    appendLine("• Cumulative Liquid: ${formatMoney(c, snapshot.cumulativeLiquidBalance)} (Nabil ${formatMoney(c, snapshot.debitBalance)} · SBL ${formatMoney(c, snapshot.siddharthaBalance)} · Myra ${formatMoney(c, snapshot.myraNabilBalance)}) | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Net Worth: ${formatMoney(c, snapshot.netWorthEstimate)}")
                     if (ssf.refundableAmount > 0.0) {
                         appendLine("• SSF Net Equity: ${formatMoney(c, ssf.netEquity)} (Saved ${formatMoney(c, ssf.refundableAmount)} − Loan ${formatMoney(c, ssf.totalDueAmount)})")
                     }

@@ -1794,7 +1794,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 if (isCloudBrain) {
                     val compactHeader = buildString {
                         appendLine("Client: ${st.profile.userName} | Currency: ${st.profile.currencySymbol} | Active Month: ${st.snapshot.currentMonthKey}")
-                        appendLine("Live Balances: Liquid Debit ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)} | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
+                        appendLine("Live Balances: Cumulative Liquid ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.cumulativeLiquidBalance)} (Nabil ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)}, SBL ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.siddharthaBalance)}, Myra ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.myraNabilBalance)}) | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
                         appendLine("Ledger Rows Synced: ${st.transactions.size} | Monthly Budget Used: ${st.snapshot.budgetUsedPercent.toInt()}% | Today Spend: ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.todaySpend)}")
                         if (st.profile.appsScriptUrl.startsWith("https://")) {
                             appendLine("Google Sheets Live Sync: Configured (use sync_day_book_now if user asks to re-check or refresh Google Sheets)")
@@ -1899,7 +1899,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         onToolExecuting = { status ->
                             _uiState.update { it.copy(advisorThinkingStatus = status) }
                         },
-                        onApprovalRequested = ::queuePendingAdvisorAction
+                        onApprovalRequested = ::queuePendingAdvisorAction,
+                        earnings = earningsCache
                     )
                     val result = gemmaEngine.generateConsultation(
                         profile = st.profile,
@@ -1938,6 +1939,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 currencySymbol = st.profile.currencySymbol,
                                 hasVerifiedHeaderAbove = hasDirectVerifiedMatch,
                                 maxPlausibleEntryCount = (st.transactions.size * 2).coerceAtLeast(250)
+                            )
+                            android.util.Log.i(
+                                "ClaraOfflineAI",
+                                "engine=${out.engineTag} tokPerSec=${out.tokensPerSec} tools=${out.toolsUsed} hasDirect=$hasDirectVerifiedMatch auditFail=${audit.hasIntegrityFailure} unverified=${audit.unverifiedCurrencyCount} corrupt=${audit.hasCorruptedNumericToken} rawLen=${out.text.length}"
                             )
                             val fallbackPrefix = cloudFallbackNote?.let { "(Cloud fallback: $it)\n\n" }.orEmpty()
                             val guardedMessage = when {

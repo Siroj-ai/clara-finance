@@ -318,4 +318,78 @@ class LedgerQueryAndBulkSplitTest {
         assertEquals(600.0, snap.topCategories30d.first { it.category == "Cigarette" }.amount, 0.01)
         assertEquals(500.0, snap.topCategories30d.first { it.category == "Groceries" }.amount, 0.01)
     }
+
+    @Test
+    fun answersTotalSalaryBiggestSpendingsAndBiggestIncomeAccurately() {
+        val txns = listOf(
+            TransactionRecord(
+                id = "sal_1", accountType = AccountType.DEBIT, dateIso = "2026-10-13", rawDate = "10/13/2026",
+                description = "Salary - Ashoj 2083", normalizedDescription = "Salary - Ashoj 2083",
+                debit = 0.0, credit = 109_469.24, balance = 110_000.0, category = "Salary & Income"
+            ),
+            TransactionRecord(
+                id = "sal_2", accountType = AccountType.DEBIT, dateIso = "2026-12-20", rawDate = "12/20/2026",
+                description = "Salary - Mangsir 2083", normalizedDescription = "Salary - Mangsir 2083",
+                debit = 0.0, credit = 36_227.24, balance = 36_227.24, category = "Salary & Income"
+            ),
+            // Miscategorized SSF Gap Loan inside Salary & Income must NOT inflate salary total or biggest income!
+            TransactionRecord(
+                id = "ssf_loan", accountType = AccountType.DEBIT, dateIso = "2026-07-29", rawDate = "7/29/2026",
+                description = "SSF:Gap Loan Payment", normalizedDescription = "SSF:Gap Loan Payment",
+                debit = 0.0, credit = 51_300.69, balance = 63_842.53, category = "Salary & Income"
+            ),
+            TransactionRecord(
+                id = "client_in", accountType = AccountType.DEBIT, dateIso = "2025-09-25", rawDate = "9/25/2025",
+                description = "FON:IBFT:AMISHA", normalizedDescription = "FON:IBFT:AMISHA",
+                debit = 0.0, credit = 156_628.0, balance = 160_000.0, category = "Transfers"
+            ),
+            TransactionRecord(
+                id = "self_in", accountType = AccountType.DEBIT, dateIso = "2026-08-21", rawDate = "8/21/2026",
+                description = "ACCOUNTFT:Siroj Gurung self", normalizedDescription = "ACCOUNTFT:Siroj Gurung self",
+                debit = 0.0, credit = 199_992.0, balance = 200_000.0, category = "Transfers"
+            ),
+            TransactionRecord(
+                id = "self_out", accountType = AccountType.DEBIT, dateIso = "2026-11-30", rawDate = "11/30/2026",
+                description = "ACCOUNTFT:Siroj Gurung-Transfer", normalizedDescription = "ACCOUNTFT:Siroj Gurung-Transfer",
+                debit = 147_158.0, credit = 0.0, balance = 5_000.0, category = "Self Transfer"
+            ),
+            TransactionRecord(
+                id = "spend_big", accountType = AccountType.DEBIT, dateIso = "2024-02-20", rawDate = "2/20/2024",
+                description = "Hotel Booking", normalizedDescription = "Hotel Booking",
+                debit = 115_208.0, credit = 0.0, balance = 10_000.0, category = "Other"
+            ),
+            TransactionRecord(
+                id = "spend_sbl", accountType = AccountType.SIDDHARTHA, dateIso = "2026-12-21", rawDate = "12/21/2026",
+                description = "Green Leaves", normalizedDescription = "Green Leaves",
+                debit = 6_000.0, credit = 0.0, balance = 1_161.71, category = "Food & Dining"
+            )
+        )
+
+        // 1. "What is my total salary?" excludes miscategorized SSF Gap Loan (51,300.69)
+        val salRes = LedgerQueryEngine.tryAnswerQuery("What is my total salary?", txns, "Rs.", LocalDate.of(2026, 12, 22))
+        assertNotNull(salRes)
+        assertEquals(2, salRes!!.entryCount)
+        assertEquals(145_696.48, salRes.totalAmount, 0.01)
+
+        // 2. "What are my biggest spendings?" ranks Hotel Booking (115,208) #1 and excludes Self Transfer (147,158)
+        val spendRes = LedgerQueryEngine.tryAnswerQuery("What are my biggest spendings?", txns, "Rs.", LocalDate.of(2026, 12, 22))
+        assertNotNull(spendRes)
+        assertEquals(2, spendRes!!.entryCount)
+        assertTrue("Expected Hotel Booking ranked #1: ${spendRes.verifiedDetailsBlock}", spendRes.verifiedDetailsBlock.contains("1. 2024-02-20: Hotel Booking — Rs. 115,208.00"))
+        assertTrue("Expected Siddhartha tag on Green Leaves: ${spendRes.verifiedDetailsBlock}", spendRes.verifiedDetailsBlock.contains("[Siddhartha] Green Leaves — Rs. 6,000.00"))
+        assertFalse("Self transfer must not appear in biggest spendings", spendRes.verifiedDetailsBlock.contains("147,158"))
+
+        // 3. "What is my biggest income?" never returns Rs. 0.00; excludes self-transfer & SSF loan; highlights largest + largest salary
+        val incRes = LedgerQueryEngine.tryAnswerQuery("What is my biggest income?", txns, "Rs.", LocalDate.of(2026, 12, 22))
+        assertNotNull(incRes)
+        assertTrue("Expected non-zero income matches", incRes!!.entryCount >= 3)
+        assertTrue("Expected AMISHA (156,628) as largest inflow: ${incRes.verifiedDetailsBlock}", incRes.verifiedDetailsBlock.contains("Rs. 156,628.00"))
+        assertTrue("Expected Ashoj salary (109,469.24) highlighted: ${incRes.verifiedDetailsBlock}", incRes.verifiedDetailsBlock.contains("Largest Salary Payout: Rs. 109,469.24"))
+        assertFalse("Self transfer 199,992 must not appear in biggest income", incRes.verifiedDetailsBlock.contains("199,992"))
+
+        // 4. Qualitative savings-tips questions must NOT be hijacked by pure ledger lookup
+        val tipsRes = LedgerQueryEngine.tryAnswerQuery("Give me 2 tips to save money this month", txns, "Rs.", LocalDate.of(2026, 12, 22))
+        assertEquals(null, tipsRes)
+        assertFalse(LedgerQueryEngine.isPureFactualLookupRequest("Give me 2 tips to save money this month"))
+    }
 }

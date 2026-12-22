@@ -128,7 +128,7 @@ fun LedgerForecastSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "MONTH-END · ${m.monthKey} · ${m.daysRemaining}D",
+                        text = "${m.monthKey} · ${m.daysRemaining}D LEFT",
                         style = MaterialTheme.typography.labelSmall,
                         color = MutedOnInk,
                         maxLines = 1,

@@ -702,4 +702,86 @@ class CashFlowForecastAndGeminiTest {
         assertEquals(65_000.0, bs["client_payable_escrow_total"]!!.jsonPrimitive.double, 0.01)
         assertEquals(5_000.0, bs["client_net_margin_total"]!!.jsonPrimitive.double, 0.01)
     }
+
+    @Test
+    fun casbaAllotmentAutoAllotsIpoWithoutFalseCrossBankPairingAndPrunesStaleHistoricalHolds() {
+        val rawDebit = listOf(
+            listOf("Date", "Description", "Debit", "Credit", "Balance", "Category"),
+            // 7-month-old May 2026 C-ASBA row whose Rs. 1,150 gap never matched a release
+            listOf("5/7/2026", "Khaja", "110", "", "1644.66", "Food & Dining"),
+            listOf("5/8/2026", "C-ASBA Fee - IPO-TAKSAR PIKHUWA KHOLA", "5", "", "489.66", "Financial & Investments"),
+            // Dec 20 Nabil +1,000 credit (must NOT falsely pair with Dec 22 Myra CASBA ALLOT -1,000!)
+            listOf("12/20/2026", "ACCOUNTFT:Siroj Gurung VCC", "", "1000", "1219.24", "Transfers"),
+            listOf("12/21/2026", "khaja", "130", "", "999.24", "Food & Dining")
+        )
+        val rawMyra = listOf(
+            listOf("Date", "Description", "Debit", "Credit", "Balance", "Category"),
+            listOf("12/4/2026", "SIROJ GURUNG", "", "100", "1100.22", "Self Transfer"),
+            listOf("12/6/2026", "C-ASBA FEE - IPO - HIM PARBAT HYDROPOWER LIMITED", "5", "", "95.22", "Financial & Investments"),
+            listOf("12/20/2026", "cig", "10", "", "236.22", "Cigarette"),
+            listOf("12/22/2026", "CASBA ALLOT OF IPO-HIM PARBAT  HYDROPOWER LIMITED", "1000", "", "236.22", "")
+        )
+
+        val bundle = DayBookParserAndHygiene.buildBundle(
+            rawDebitRows = rawDebit,
+            rawCreditRows = emptyList(),
+            rawSsfRows = emptyList(),
+            rawEarningsRows = emptyList(),
+            abbreviations = DayBookParserAndHygiene.defaultAbbreviations(),
+            syncedLabel = "Test",
+            rawMyraRows = rawMyra
+        )
+
+        // 1. Stale May 2026 Taksar hold (>45d old) is pruned; Him Parbat auto-resolved to ALLOTTED (NOT RELEASED!)
+        assertEquals(1, bundle.detectedIpoHolds.size)
+        val himParbat = bundle.detectedIpoHolds.first()
+        assertTrue(himParbat.companyName.contains("HIM PARBAT", ignoreCase = true))
+        assertTrue("Expected CASBA ALLOT to resolve hold to ALLOTTED", himParbat.isAllotted)
+        assertEquals(1_000.0, himParbat.holdAmount, 0.01)
+        assertEquals("2026-12-22", himParbat.resolvedDateIso)
+
+        // 2. CASBA ALLOT debit is NOT falsely paired as a cross-bank transfer with Dec 20 Nabil VCC credit!
+        val allotTx = bundle.transactions.first { it.description.contains("CASBA ALLOT", ignoreCase = true) }
+        val vccTx = bundle.transactions.first { it.description.contains("VCC", ignoreCase = true) }
+        assertFalse("CASBA ALLOT must not be flagged as cross-bank transfer", allotTx.settledByTxId == DayBookParserAndHygiene.FLAG_CROSS_BANK_TRANSFER)
+        assertFalse("Nabil VCC credit must not be paired with Myra CASBA ALLOT", vccTx.settledByTxId == DayBookParserAndHygiene.FLAG_CROSS_BANK_TRANSFER)
+        assertTrue("CASBA ALLOT must be excluded from lifestyle consumption spend", DayBookParserAndHygiene.isNonConsumptionTransfer(allotTx))
+        assertFalse("CASBA ALLOT must not trigger a running balance anomaly", allotTx.isBalanceAnomaly)
+
+        // 3. Reconciling previously cached stale/active holds cleans up Taksar and upgrades Him Parbat to ALLOTTED
+        val oldCachedHolds = listOf(
+            IpoHoldRecord(
+                id = "ipo_myra_old",
+                companyName = "HIM PARBAT HYDROPOWER LIMITED",
+                appliedDateIso = "2026-12-06",
+                holdAmount = 1_000.0,
+                accountType = AccountType.MYRA_NABIL,
+                sourceTxFingerprint = "MYRA_NABIL|2026-12-06|500|0|9522",
+                status = "ACTIVE"
+            ),
+            IpoHoldRecord(
+                id = "ipo_taksar_old",
+                companyName = "TAKSAR PIKHUWA KHOLA",
+                appliedDateIso = "2026-05-08",
+                holdAmount = 1_150.0,
+                accountType = AccountType.DEBIT,
+                sourceTxFingerprint = "DEBIT|2026-05-08|500|0|48966",
+                status = "ACTIVE"
+            )
+        )
+        val reconciled = DayBookParserAndHygiene.reconcileIpoHoldsWithTransactions(
+            existingHolds = oldCachedHolds,
+            transactions = bundle.transactions,
+            referenceDate = LocalDate.of(2026, 12, 22)
+        )
+        assertEquals(1, reconciled.size)
+        assertTrue(reconciled.first().isAllotted)
+        assertEquals("2026-12-22", reconciled.first().resolvedDateIso)
+
+        // 4. Winsorized daily mean dampens a single extreme Rs. 62,000 outlier day
+        val rawDays = List(20) { 200.0 } + listOf(62_000.0)
+        val rawMean = rawDays.average()
+        val robustMean = CashFlowForecastEngine.winsorizedDailyMean(rawDays)
+        assertTrue("Expected raw mean > 3000 ($rawMean) to be dampened below 1000 ($robustMean)", rawMean > 3_000.0 && robustMean < 1_000.0)
+    }
 }

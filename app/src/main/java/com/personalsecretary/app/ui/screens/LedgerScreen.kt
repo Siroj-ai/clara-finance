@@ -361,7 +361,7 @@ fun LedgerScreen(
                         .height(IntrinsicSize.Max)
                 ) {
                     BalanceMatrixCell(
-                        kicker = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) "CUMULATIVE LIQUID" else "DEBIT LIQUID",
+                        kicker = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) "CUMULATIVE LIQUID · TAP SBL" else "DEBIT LIQUID",
                         value = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.cumulativeLiquidBalance),
                         sub = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) {
                             "Nabil ${compactAmountLabel(snapshot.debitBalance)} · SBL ${compactAmountLabel(snapshot.siddharthaBalance)} · Myra ${compactAmountLabel(snapshot.myraNabilBalance)}"
@@ -780,7 +780,12 @@ fun LedgerScreen(
                     }
                 } else {
                     items(groupedByDate, key = { it.key }) { (dateIso, dayTxns) ->
-                        val dayDebitTotal = dayTxns.sumOf { it.debit }
+                        val daySpendTotal = dayTxns
+                            .filterNot { DayBookParserAndHygiene.isNonConsumptionTransfer(it) }
+                            .sumOf { it.debit }
+                        val dayNonConsumptionTotal = dayTxns
+                            .filter { DayBookParserAndHygiene.isNonConsumptionTransfer(it) }
+                            .sumOf { it.debit }
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -793,12 +798,19 @@ fun LedgerScreen(
                                     color = InkMuted,
                                     fontWeight = FontWeight.Bold
                                 )
-                                if (dayDebitTotal > 0.0) {
+                                if (daySpendTotal > 0.0) {
                                     Text(
-                                        text = "-${ExecutiveAnalyticsEngine.formatMoney(cur, dayDebitTotal)}",
+                                        text = "-${ExecutiveAnalyticsEngine.formatMoney(cur, daySpendTotal)}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = TerracottaAlert,
                                         fontWeight = FontWeight.SemiBold
+                                    )
+                                } else if (dayNonConsumptionTotal > 0.0) {
+                                    Text(
+                                        text = "Transfer / IPO ${ExecutiveAnalyticsEngine.formatWholeMoney(cur, dayNonConsumptionTotal)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = InkMuted,
+                                        fontWeight = FontWeight.Medium
                                     )
                                 }
                             }

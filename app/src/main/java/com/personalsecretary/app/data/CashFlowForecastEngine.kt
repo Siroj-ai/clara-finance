@@ -172,10 +172,10 @@ object CashFlowForecastEngine {
             cursor = cursor.plusDays(1)
         }
         val weekdayAvg = DayBookParserAndHygiene.round2(
-            if (weekdaySpends.isNotEmpty()) weekdaySpends.average() else 0.0
+            winsorizedDailyMean(weekdaySpends)
         )
         val weekendAvg = DayBookParserAndHygiene.round2(
-            if (weekendSpends.isNotEmpty()) weekendSpends.average() else weekdayAvg
+            if (weekendSpends.isNotEmpty()) winsorizedDailyMean(weekendSpends) else weekdayAvg
         )
 
         // Current month actuals (own-bank consumption excluding self/inter-bank transfers)
@@ -961,6 +961,22 @@ object CashFlowForecastEngine {
         if (older <= 100.0) return 0.0
         val rawMonthlyStep = ((newer - older) / older) / half.toDouble()
         return rawMonthlyStep.coerceIn(-0.04, 0.04)
+    }
+
+    /**
+     * Winsorized daily average that caps extreme one-off lump-sum outlier days (e.g., an occasional
+     * Rs. 62,000 one-time transfer or medical event) at the 90th percentile of active spend days
+     * (floored at 3x median active day) so recurring forward daily pace stays realistic.
+     */
+    internal fun winsorizedDailyMean(values: List<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        val active = values.filter { it > 0.0 }.sorted()
+        if (active.size < 6) return values.average()
+        val p90Idx = ((active.size - 1) * 0.90).toInt().coerceIn(0, active.lastIndex)
+        val p90 = active[p90Idx]
+        val med = medianDouble(active)
+        val cap = max(p90, med * 3.0).coerceAtLeast(1_500.0)
+        return values.map { min(it, cap) }.average()
     }
 
     private fun medianDouble(values: List<Double>): Double {

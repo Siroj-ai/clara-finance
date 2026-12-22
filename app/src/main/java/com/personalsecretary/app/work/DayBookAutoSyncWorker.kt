@@ -78,6 +78,14 @@ class DayBookAutoSyncWorker(
                 hygiene = bundle.hygieneReport,
                 hasSplitItemsTab = bundle.hasSplitItemsTab
             )
+            val existingHolds = db.loadIpoHolds()
+            val mergedHolds = com.personalsecretary.app.data.DayBookParserAndHygiene.mergeDetectedIpoHolds(
+                existingHolds = existingHolds,
+                detectedHolds = bundle.detectedIpoHolds
+            )
+            if (mergedHolds != existingHolds) {
+                db.saveIpoHolds(mergedHolds)
+            }
             return true
         }
     }

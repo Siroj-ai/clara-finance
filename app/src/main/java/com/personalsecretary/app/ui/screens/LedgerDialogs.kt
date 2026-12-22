@@ -366,32 +366,62 @@ fun AddTransactionDialog(
 
                 if (!isWifeCash && !isShopCredit) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        AtelierFilterChip(
-                            selected = isDebit,
-                            label = if (isCashWallet) "Cash Spend (Out)" else "Expense (Debit)",
-                            selectedContainerColor = TerracottaAlert,
-                            selectedLabelColor = PaperSurface,
-                            onClick = {
-                                isDebit = true
-                                if (category == "Salary & Income" || category == "Self Transfer") category = "Food & Dining"
-                            }
-                        )
-                        AtelierFilterChip(
-                            selected = !isDebit,
-                            label = if (isCashWallet) "Cash Top-Up (In)" else "Income / Load (Credit)",
-                            selectedContainerColor = OlivePositive,
-                            selectedLabelColor = PaperSurface,
-                            onClick = {
-                                isDebit = false
-                                splitMode = false
-                                category = if (isOtherBank || isCashWallet) "Self Transfer" else "Salary & Income"
-                            }
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (isDebit) TerracottaAlert else PaperSurface,
+                            border = BorderStroke(1.dp, if (isDebit) TerracottaAlert else HairlineRule),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable {
+                                    isDebit = true
+                                    if (category == "Salary & Income" || category == "Self Transfer") category = "Food & Dining"
+                                }
+                        ) {
+                            Text(
+                                text = if (isCashWallet) "Cash Out" else "Expense (Debit)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isDebit) PaperSurface else InkSecondary,
+                                fontWeight = if (isDebit) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (!isDebit) OlivePositive else PaperSurface,
+                            border = BorderStroke(1.dp, if (!isDebit) OlivePositive else HairlineRule),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable {
+                                    isDebit = false
+                                    splitMode = false
+                                    category = if (isOtherBank || isCashWallet) "Self Transfer" else "Salary & Income"
+                                }
+                        ) {
+                            Text(
+                                text = if (isCashWallet) "Cash Top-Up" else "Income (Credit)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (!isDebit) PaperSurface else InkSecondary,
+                                fontWeight = if (!isDebit) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                            )
+                        }
                     }
                 }
                 OutlinedTextField(

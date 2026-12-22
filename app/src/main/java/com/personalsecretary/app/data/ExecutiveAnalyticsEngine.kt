@@ -798,7 +798,16 @@ object ExecutiveAnalyticsEngine {
 
         val last7DaysSummary = (0L..6L).mapNotNull { offset ->
             val dIso = today.minusDays(offset).format(isoFmt)
-            val dayTxns = chronologicalDesc.filter { it.dateIso == dIso && it.accountType == AccountType.DEBIT }
+            val dayTxns = chronologicalDesc.filter {
+                it.dateIso == dIso &&
+                    (it.accountType == AccountType.DEBIT ||
+                        it.accountType == AccountType.SIDDHARTHA ||
+                        it.accountType == AccountType.MYRA_NABIL ||
+                        it.accountType == AccountType.OTHER_BANK ||
+                        it.accountType == AccountType.CASH_WALLET ||
+                        it.accountType == AccountType.SHOP_CREDIT) &&
+                    !DayBookParserAndHygiene.isNonConsumptionTransfer(it)
+            }
             if (dayTxns.isEmpty()) null else {
                 val spend = DayBookParserAndHygiene.round2(dayTxns.sumOf { it.debit })
                 val inc = DayBookParserAndHygiene.round2(dayTxns.sumOf { it.credit })
@@ -895,7 +904,10 @@ object ExecutiveAnalyticsEngine {
         sb.appendLine()
         sb.appendLine("1. Financial Position")
         if (snapshot.hygieneReport.uniqueDebitRows > 0) {
-            sb.appendLine("• Liquid balance stands at ${formatMoney(c, snapshot.debitBalance)}, with Credit Card at ${formatMoney(c, snapshot.creditCardBalance)} and SSF net equity at ${formatMoney(c, snapshot.ssfSummary.netEquity)}.")
+            val bankSplit = if (snapshot.siddharthaBalance != 0.0 || snapshot.myraNabilBalance != 0.0) {
+                " (Nabil ${formatMoney(c, snapshot.debitBalance)} · Siddhartha ${formatMoney(c, snapshot.siddharthaBalance)} · Myra ${formatMoney(c, snapshot.myraNabilBalance)})"
+            } else ""
+            sb.appendLine("• Cumulative liquid balance stands at ${formatMoney(c, snapshot.cumulativeLiquidBalance)}$bankSplit, with Credit Card at ${formatMoney(c, snapshot.creditCardBalance)} and SSF net equity at ${formatMoney(c, snapshot.ssfSummary.netEquity)}.")
             sb.appendLine("• Active month (${snapshot.currentMonthKey}): ${formatMoney(c, snapshot.currentMonthExpense)} spent vs. ${formatMoney(c, snapshot.currentMonthIncome)} received (${snapshot.budgetUsedPercent}% of your ${formatMoney(c, profile.monthlySpendBudget)} budget; 30d burn ${formatMoney(c, snapshot.dailyBurnRate30d)}/day).")
             snapshot.topCategories30d.firstOrNull()?.let { top ->
                 sb.appendLine("• Top 30-day category: ${top.category} at ${formatMoney(c, top.amount)} (${top.sharePercent}%).")

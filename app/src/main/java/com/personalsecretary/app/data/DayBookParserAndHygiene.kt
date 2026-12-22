@@ -205,7 +205,7 @@ object DayBookParserAndHygiene {
         val ssf = parseSsf(rawSsfRows)
         val earnings = parseEarnings(rawEarningsRows)
         val combinedAnomalies = (debitResult.anomalies + myraResult.anomalies).takeLast(12)
-        val detectedHolds = (debitResult.detectedIpoHolds + myraResult.detectedIpoHolds)
+        val detectedHolds = deduplicateDetectedIpoHolds(debitResult.detectedIpoHolds + myraResult.detectedIpoHolds)
 
         val hygiene = FinancialHygieneReport(
             rawDebitRows = debitResult.rawRowCount,
@@ -404,12 +404,14 @@ object DayBookParserAndHygiene {
         val sorted = indexed.sortedWith(compareBy<Pair<Int, TransactionRecord>> { it.second.dateIso }.thenBy { it.first })
             .map { it.second }
 
-        // Running balance verification & C-ASBA IPO Hold auto-detection
+        // Running balance verification & C-ASBA IPO Hold auto-detection / allotment resolution
         val anomalies = mutableListOf<BalanceAnomaly>()
         val verified = mutableListOf<TransactionRecord>()
         val detectedHolds = mutableListOf<IpoHoldRecord>()
         var prevBal: Double? = null
         val checksRunningBalance = accountType == AccountType.DEBIT || accountType == AccountType.MYRA_NABIL
+        val latestAccountDate = sorted.lastOrNull { it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
+            ?.let { runCatching { LocalDate.parse(it.dateIso, isoFormatter) }.getOrNull() }
 
         for (rec in sorted) {
             var isAnomaly = false
@@ -433,10 +435,32 @@ object DayBookParserAndHygiene {
                             status = "ACTIVE"
                         )
                         isAnomaly = false
+                    } else if (isIpoCasbaAllotment(rec) && diff >= 500.0) {
+                        // Case 2a: Official C-ASBA Allotment debit (Available Balance stays unchanged -> +holdAmount diff)
+                        val allotCompany = extractIpoCompanyName(rec)
+                        val matchingHoldIdx = findMatchingActiveIpoHoldIndex(
+                            holds = detectedHolds,
+                            amountHint = rec.debit,
+                            diffAmount = diff,
+                            companyHint = allotCompany
+                        )
+                        if (matchingHoldIdx >= 0) {
+                            detectedHolds[matchingHoldIdx] = detectedHolds[matchingHoldIdx].copy(
+                                holdAmount = round2(rec.debit),
+                                status = "ALLOTTED",
+                                resolvedDateIso = rec.dateIso
+                            )
+                        }
+                        isAnomaly = false
                     } else {
-                        // Case 2: Subsequent Available Balance bounce-back releasing an earlier active IPO hold
+                        // Case 2b: Subsequent Available Balance bounce-back releasing an earlier active IPO hold (Not Allotted)
                         val matchingHoldIdx = if (diff >= 500.0) {
-                            detectedHolds.indexOfLast { h -> h.isActive && abs(diff - h.holdAmount) <= 1.0 }
+                            findMatchingActiveIpoHoldIndex(
+                                holds = detectedHolds,
+                                amountHint = diff,
+                                diffAmount = diff,
+                                companyHint = ""
+                            )
                         } else -1
                         if (matchingHoldIdx >= 0) {
                             detectedHolds[matchingHoldIdx] = detectedHolds[matchingHoldIdx].copy(
@@ -463,20 +487,141 @@ object DayBookParserAndHygiene {
             verified += rec.copy(isBalanceAnomaly = isAnomaly, balanceDiff = diff)
         }
 
+        // Prune stale unresolved auto-detected IPO holds older than 45 days (Nepal IPOs settle in ~10-25 days)
+        val freshDetectedHolds = detectedHolds.filter { hold ->
+            !hold.isActive || !isStaleAutoIpoHold(hold, latestAccountDate)
+        }
+
         return CleanedAccountResult(
             records = verified,
             rawRowCount = rawValidCount,
             duplicatesRemoved = duplicatesRemoved,
             autoCategorizedCount = autoCategorizedCount,
             anomalies = anomalies,
-            detectedIpoHolds = detectedHolds
+            detectedIpoHolds = freshDetectedHolds
         )
+    }
+
+    private fun findMatchingActiveIpoHoldIndex(
+        holds: List<IpoHoldRecord>,
+        amountHint: Double,
+        diffAmount: Double,
+        companyHint: String
+    ): Int {
+        val cleanCompany = companyHint.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        if (cleanCompany.length >= 5) {
+            val byName = holds.indexOfLast { h ->
+                if (!h.isActive) return@indexOfLast false
+                val hName = h.companyName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                hName.length >= 5 && (hName.contains(cleanCompany.take(10)) || cleanCompany.contains(hName.take(10)))
+            }
+            if (byName >= 0) return byName
+        }
+        val exact = holds.indexOfLast { h ->
+            h.isActive && (abs(diffAmount - h.holdAmount) <= 1.0 || abs(amountHint - h.holdAmount) <= 1.0)
+        }
+        if (exact >= 0) return exact
+        return holds.indexOfLast { h ->
+            h.isActive && diffAmount >= 1000.0 && h.holdAmount >= diffAmount && (h.holdAmount - diffAmount) <= 500.0
+        }
+    }
+
+    internal fun isStaleAutoIpoHold(hold: IpoHoldRecord, referenceDate: LocalDate?): Boolean {
+        if (!hold.isActive || referenceDate == null) return false
+        val applied = runCatching { LocalDate.parse(hold.appliedDateIso, isoFormatter) }.getOrNull() ?: return false
+        val ageDays = java.time.temporal.ChronoUnit.DAYS.between(applied, referenceDate)
+        return ageDays > 45L
+    }
+
+    internal fun deduplicateDetectedIpoHolds(holds: List<IpoHoldRecord>): List<IpoHoldRecord> {
+        if (holds.size <= 1) return holds
+        val bySlot = LinkedHashMap<String, IpoHoldRecord>()
+        holds.forEach { hold ->
+            val normCompany = hold.companyName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").take(16)
+            val key = "${hold.appliedDateIso}|$normCompany"
+            val existing = bySlot[key]
+            if (existing == null) {
+                bySlot[key] = hold
+            } else {
+                val preferNew = (!hold.isActive && existing.isActive) ||
+                    (hold.status == existing.status && hold.accountType == AccountType.MYRA_NABIL && existing.accountType == AccountType.DEBIT)
+                if (preferNew) bySlot[key] = hold
+            }
+        }
+        return bySlot.values.toList()
+    }
+
+    fun mergeDetectedIpoHolds(
+        existingHolds: List<IpoHoldRecord>,
+        detectedHolds: List<IpoHoldRecord>,
+        referenceDate: LocalDate = LocalDate.now()
+    ): List<IpoHoldRecord> {
+        val byKey = LinkedHashMap<String, IpoHoldRecord>()
+        existingHolds.forEach { h ->
+            // Drop stale auto-detected ACTIVE holds >45d old; keep user-manual holds (blank fingerprint) & resolved holds
+            val isAutoDetected = h.sourceTxFingerprint.isNotBlank()
+            if (isAutoDetected && h.isActive && isStaleAutoIpoHold(h, referenceDate)) {
+                return@forEach
+            }
+            val k = h.sourceTxFingerprint.ifBlank { h.id }
+            byKey[k] = h
+        }
+        detectedHolds.forEach { fresh ->
+            val k = fresh.sourceTxFingerprint.ifBlank { fresh.id }
+            val existing = byKey[k]
+            if (existing == null) {
+                byKey[k] = fresh
+            } else if (existing.isActive && (fresh.isAllotted || fresh.isReleased)) {
+                byKey[k] = existing.copy(
+                    holdAmount = if (fresh.isAllotted && fresh.holdAmount > 0.0) fresh.holdAmount else existing.holdAmount,
+                    status = fresh.status,
+                    resolvedDateIso = fresh.resolvedDateIso
+                )
+            }
+        }
+        return deduplicateDetectedIpoHolds(byKey.values.toList())
+            .sortedByDescending { it.appliedDateIso }
+    }
+
+    /**
+     * Reconciles cached IPO holds against already-synced SQLite transactions on startup/resume
+     * (e.g., if a CASBA ALLOT row arrived earlier or an auto-detected hold aged past 45 days).
+     */
+    fun reconcileIpoHoldsWithTransactions(
+        existingHolds: List<IpoHoldRecord>,
+        transactions: List<TransactionRecord>,
+        referenceDate: LocalDate = LocalDate.now()
+    ): List<IpoHoldRecord> {
+        if (existingHolds.isEmpty()) return emptyList()
+        val allotRows = transactions.filter { isIpoCasbaAllotment(it) }
+        val updated = existingHolds.mapNotNull { hold ->
+            if (!hold.isActive) return@mapNotNull hold
+            val matchedAllot = allotRows.lastOrNull { tx ->
+                tx.dateIso >= hold.appliedDateIso &&
+                    (tx.accountType == hold.accountType ||
+                        extractIpoCompanyName(tx).lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").take(10) ==
+                        hold.companyName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "").take(10))
+            }
+            if (matchedAllot != null) {
+                hold.copy(
+                    holdAmount = round2(matchedAllot.debit),
+                    status = "ALLOTTED",
+                    resolvedDateIso = matchedAllot.dateIso
+                )
+            } else if (hold.sourceTxFingerprint.isNotBlank() && isStaleAutoIpoHold(hold, referenceDate)) {
+                null
+            } else {
+                hold
+            }
+        }
+        return deduplicateDetectedIpoHolds(updated).sortedByDescending { it.appliedDateIso }
     }
 
     /**
      * Pairs matching bank-to-bank transfers across Nabil Salary (DEBIT), Siddhartha Bank (SIDDHARTHA),
      * and Myra (MYRA_NABIL) within +/-2 days, allowing up to Rs. 20 for ConnectIPS/Fonepay transfer fees
      * (e.g., Rs. 147,158 Nabil debit -> Rs. 147,150 Siddhartha credit with Rs. 8 cIPS charge).
+     * Never mis-pairs C-ASBA IPO allotments, ATM withdrawals, salary credits, or everyday retail spends.
      */
     fun pairCrossBankSelfTransfers(txns: List<TransactionRecord>): List<TransactionRecord> {
         val bankAccounts = setOf(AccountType.DEBIT, AccountType.SIDDHARTHA, AccountType.MYRA_NABIL)
@@ -486,9 +631,27 @@ object DayBookParserAndHygiene {
         fun parseDay(iso: String): LocalDate? =
             runCatching { LocalDate.parse(iso, isoFormatter) }.getOrNull()
 
+        fun isExcludedFromCrossBankPairing(tx: TransactionRecord): Boolean {
+            if (isIpoCasbaAllotment(tx) || isIpoCasbaFee(tx) || isAtmWithdrawal(tx)) return true
+            val d = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+            return d.contains("salary") || d.contains("payroll") || d.contains("ssf")
+        }
+
+        fun looksLikeBankTransfer(tx: TransactionRecord): Boolean {
+            if (tx.category.equals("Transfers", ignoreCase = true) || tx.category.equals("Self Transfer", ignoreCase = true)) {
+                return true
+            }
+            val d = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+            return d.contains("accountft") || d.contains("ibft") || d.contains("cips") ||
+                d.contains("fund trf") || d.contains("transfer") || d.contains("self") ||
+                d.contains("siroj") || d.contains("nabil") || d.contains("siddhartha") ||
+                d.contains("sbl") || d.contains("ips") || d.contains("fon:")
+        }
+
         for (i in result.indices) {
             val debTx = result[i]
             if (debTx.accountType !in bankAccounts || debTx.debit <= 0.0 || debTx.credit > 0.0) continue
+            if (isExcludedFromCrossBankPairing(debTx)) continue
             val debDate = parseDay(debTx.dateIso) ?: continue
             var bestMatchIdx = -1
             var bestFeeDiff = Double.MAX_VALUE
@@ -497,6 +660,8 @@ object DayBookParserAndHygiene {
                 val credTx = result[j]
                 if (credTx.accountType !in bankAccounts || credTx.accountType == debTx.accountType) continue
                 if (credTx.credit <= 0.0 || credTx.debit > 0.0) continue
+                if (isExcludedFromCrossBankPairing(credTx)) continue
+                if (!looksLikeBankTransfer(debTx) && !looksLikeBankTransfer(credTx)) continue
                 val credDate = parseDay(credTx.dateIso) ?: continue
                 val dayDelta = abs(java.time.temporal.ChronoUnit.DAYS.between(debDate, credDate))
                 if (dayDelta > 2L) continue
@@ -566,11 +731,18 @@ object DayBookParserAndHygiene {
             (desc.contains("ipo") || desc.contains("fee") || desc.contains("fpo"))
     }
 
+    fun isIpoCasbaAllotment(tx: TransactionRecord): Boolean {
+        if (tx.debit < 500.0) return false
+        val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
+        return (desc.contains("casba") || desc.contains("c-asba") || desc.contains("asba")) &&
+            (desc.contains("allot") || desc.contains("ipo") || desc.contains("fpo"))
+    }
+
     fun extractIpoCompanyName(tx: TransactionRecord): String {
         val raw = tx.description.ifBlank { tx.normalizedDescription }.trim()
         val afterIpo = raw.substringAfter("IPO", "").trimStart(' ', '-', ':', '/')
         val candidate = if (afterIpo.isNotBlank()) afterIpo else raw.substringAfter("Fee", raw).trimStart(' ', '-', ':', '/')
-        return candidate.ifBlank { "IPO Application" }.take(44)
+        return candidate.replace(Regex("\\s+"), " ").ifBlank { "IPO Application" }.take(44)
     }
 
     fun isNamasteOrPartyPayment(tx: TransactionRecord): Boolean {
@@ -630,6 +802,7 @@ object DayBookParserAndHygiene {
      */
     fun isNonConsumptionTransfer(tx: TransactionRecord): Boolean {
         if (isSelfTransfer(tx)) return true
+        if (isIpoCasbaAllotment(tx)) return true
         if (tx.category.equals("Transfers", ignoreCase = true)) {
             val desc = "${tx.normalizedDescription} ${tx.description}".lowercase(Locale.US)
             val looksLikeLivingExpense = desc.contains("rent") ||
@@ -671,7 +844,7 @@ object DayBookParserAndHygiene {
                 d.contains("tongba") || d.contains("chhyang") || d.contains("liquor") ||
                 d.contains("alcohol") || d.contains("smoke") ||
                 d == "cg" || d == "cig" || d == "ciggy" || d == "musta" || d == "pilot" -> "Tobacco & Alcohol"
-            d.contains("c-asba") || d.contains("nabil stock") || d.contains("dp-nabil") || d.contains("broker") ||
+            d.contains("c-asba") || d.contains("casba") || d.contains("nabil stock") || d.contains("dp-nabil") || d.contains("broker") ||
                 d.contains("meroshare") || d.contains("dmat") || d.contains("demat") || d.contains("cdsc") ||
                 d.contains("nepse") || d.contains("ipo") || d.contains("share") ||
                 d.contains("cc pmt") || d.contains("card_payment") || d.contains("card payment") ||

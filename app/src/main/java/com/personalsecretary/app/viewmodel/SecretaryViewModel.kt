@@ -187,7 +187,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             ssfCache = database.loadSsfSummary()
             earningsCache = database.loadEarnings()
             hygieneCache = database.loadHygieneReport()
-            ipoHoldsCache = database.loadIpoHolds()
+            val loadedHolds = database.loadIpoHolds()
+            val reconciledHolds = DayBookParserAndHygiene.reconcileIpoHoldsWithTransactions(loadedHolds, txns)
+            if (reconciledHolds != loadedHolds) {
+                database.saveIpoHolds(reconciledHolds)
+            }
+            ipoHoldsCache = reconciledHolds
             clientDealsCache = database.loadClientDeals()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
             val chat = database.loadChatMessages(80)
@@ -244,22 +249,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun mergeDetectedIpoHolds(detected: List<IpoHoldRecord>): List<IpoHoldRecord> {
-        if (detected.isEmpty()) return ipoHoldsCache
-        val byKey = LinkedHashMap<String, IpoHoldRecord>()
-        ipoHoldsCache.forEach { h ->
-            val k = h.sourceTxFingerprint.ifBlank { h.id }
-            byKey[k] = h
-        }
-        detected.forEach { fresh ->
-            val k = fresh.sourceTxFingerprint.ifBlank { fresh.id }
-            val existing = byKey[k]
-            if (existing == null) {
-                byKey[k] = fresh
-            } else if (existing.isActive && fresh.isReleased) {
-                byKey[k] = existing.copy(status = "RELEASED", resolvedDateIso = fresh.resolvedDateIso)
-            }
-        }
-        return byKey.values.sortedByDescending { it.appliedDateIso }
+        return DayBookParserAndHygiene.mergeDetectedIpoHolds(
+            existingHolds = ipoHoldsCache,
+            detectedHolds = detected
+        )
     }
 
     fun onForegroundResume() {
@@ -271,6 +264,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 ssfCache = database.loadSsfSummary()
                 earningsCache = database.loadEarnings()
                 hygieneCache = database.loadHygieneReport()
+                val loadedHolds = database.loadIpoHolds()
+                val reconciledHolds = DayBookParserAndHygiene.reconcileIpoHoldsWithTransactions(loadedHolds, txns)
+                if (reconciledHolds != loadedHolds) {
+                    database.saveIpoHolds(reconciledHolds)
+                }
+                ipoHoldsCache = reconciledHolds
                 _uiState.update { it.copy(transactions = txns) }
                 recomputeSnapshot()
             }

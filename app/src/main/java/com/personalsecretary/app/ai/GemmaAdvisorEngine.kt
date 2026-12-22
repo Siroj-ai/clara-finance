@@ -76,6 +76,7 @@ internal fun buildSharedAdvisorSystemPrompt(
         - REAL ACTIONS: When the client asks you to DO something — log an expense/income (`log_expense_or_income`), sync Google Sheets (`sync_day_book_now`), or remember a rule/preference (`remember_preference_or_note`) — execute the tool directly and explain clearly what was queued or done.
         - EXCLUSIONS: When the client says "excluding X", "except X", or "without X", filter X out cleanly (`exclude_keywords` or SQL `WHERE ... NOT LIKE ...`, and `include_ssf=false` if excluding SSF) and do NOT discuss the excluded topic.
         - Copy exact currency totals, counts, and dates verbatim from tool results. Never invent, round arbitrarily, or alter numbers returned by tools.
+        - Never print raw internal function or tool names (such as `log_expense_or_income` or `query_ledger_totals`) in your visible response — always describe actions in plain natural language.
         """.trimIndent()
     } else {
         """
